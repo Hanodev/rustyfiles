@@ -858,6 +858,8 @@ mod marquee_ctrl_tests {
 }
 
 pub enum FolderEvent {
+    #[cfg(target_os = "linux")]
+    ConnectNetworkPlace(String, bool),
     OpenInNewTab(Location),
     /// A new tab for the folder, with the item of that name selected once it is listed ("Open file location" with Ctrl).
     OpenInNewTabSelecting(Location, String),
@@ -9331,6 +9333,15 @@ impl FolderView {
         }
         let Some(path) = self.path_of(ei) else { return };
         let e = &self.entries[ei as usize];
+        #[cfg(target_os = "linux")]
+        if e.is_dir()
+            && let Some(root) = self.location().path().and_then(rf_win::network::server_root)
+        {
+            let Some(uri) = rf_win::gvfs::share_uri(&root, &e.name) else { return };
+            let new_tab = !self.picking && cx.global::<crate::settings::Settings>().open_folders_in_new_tab;
+            cx.emit(FolderEvent::ConnectNetworkPlace(uri, new_tab));
+            return;
+        }
         // a later part of a split archive opens the whole archive, from its first part when that is listed here too
         let first = crate::archive_view::first_part(&path)
             .filter(|f| f.file_name().and_then(|n| n.to_str()).is_some_and(|n| self.entries.iter().any(|x| *x.name == *n)));

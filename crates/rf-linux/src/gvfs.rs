@@ -17,6 +17,61 @@ pub fn is_uri(text: &str) -> bool {
     SCHEMES.iter().any(|s| t.len() > s.len() && t[..s.len()].eq_ignore_ascii_case(s))
 }
 
+/// The virtual SMB server root GIO lists without mounting (`smb://user@server/`).
+pub fn server_root(path: &Path) -> Option<String> {
+    let text = path.to_str()?.trim();
+    let scheme = text.get(..6)?;
+    if !scheme.eq_ignore_ascii_case("smb://") {
+        return None;
+    }
+    let rest = &text[6..];
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if authority.is_empty() || !path.bytes().all(|b| b == b'/') || authority.chars().any(|c| matches!(c, '?' | '#' | '\\')) {
+        return None;
+    }
+    Some(format!("smb://{authority}/"))
+}
+
+/// A selected server share as a URI path segment, preserving the root's user and domain.
+pub fn share_uri(root: &str, name: &str) -> Option<String> {
+    if server_root(Path::new(root)).is_none()
+        || name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.chars().any(|c| matches!(c, '/' | '\\'))
+    {
+        return None;
+    }
+    let encoded: String = name
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    Some(format!("{}/{encoded}", root.trim_end_matches('/')))
+}
+
+/// Server share names returned by GIO; sorting and filtering match the Windows server-root view.
+pub fn share_names(listing: &str) -> Vec<String> {
+    let mut names: Vec<String> = listing
+        .lines()
+        .map(str::trim)
+        .map(|name| name.trim_end_matches('/'))
+        .filter(|name| !name.is_empty() && !name.ends_with('$'))
+        .map(str::to_owned)
+        .collect();
+    names.sort_by(|a, b| rf_core::sort::natural_cmp(a, b));
+    names.dedup();
+    names
+}
+
+/// Shares exposed by the virtual SMB server root; unlike a mounted share, the root itself has no FUSE path (issue 5396).
+pub fn shares(root: &str, limit: Duration) -> std::io::Result<Vec<String>> {
+    let result = run_gio(&["list", root], limit).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    Ok(share_names(&result))
+}
+
 /// Where GVfs shows its mounts (`/run/user/1000/gvfs`).
 fn root() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()).map(|d| PathBuf::from(d).join("gvfs"))
@@ -349,6 +404,27 @@ mod tests {
         assert!(!is_uri("/home/me"));
         assert!(!is_uri("https://example.com"));
         assert!(!is_uri("ftp://host/"), "FTP is rustyfiles' own");
+    }
+
+    #[test]
+    fn smb_server_roots_preserve_the_authenticated_authority() {
+        assert_eq!(server_root(Path::new("smb://DOMAIN;user@nas/")), Some("smb://DOMAIN;user@nas/".into()));
+        assert_eq!(server_root(Path::new("SMB://user@nas")), Some("smb://user@nas/".into()));
+        assert_eq!(server_root(Path::new("smb://nas/share")), None);
+        assert_eq!(server_root(Path::new("smb://nas/?query")), None);
+        assert_eq!(server_root(Path::new("dav://nas/")), None);
+    }
+
+    #[test]
+    fn server_share_names_and_uris_are_safe_and_sorted() {
+        assert_eq!(
+            share_names("Public/\nFolder 2/\nFolder 10/\nIPC$/\n\n"),
+            vec!["Folder 2".to_string(), "Folder 10".to_string(), "Public".to_string()]
+        );
+        assert_eq!(share_uri("smb://DOMAIN;user@nas/", "Team files"), Some("smb://DOMAIN;user@nas/Team%20files".into()));
+        assert_eq!(share_uri("smb://nas/", "Finance#1"), Some("smb://nas/Finance%231".into()));
+        assert_eq!(share_uri("smb://nas/", "../share"), None);
+        assert_eq!(share_uri("dav://nas/", "share"), None);
     }
 
     #[test]
