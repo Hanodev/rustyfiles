@@ -121,6 +121,41 @@ impl Workspace {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    fn ask_share_password(
+        &mut self,
+        root: String,
+        refused: bool,
+        tab: Entity<crate::folder_view::FolderView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::prompt::{Button, Kind};
+        let msg = if refused {
+            crate::t!("The password was not accepted. Try again.")
+        } else {
+            crate::t!("This place asks for a password. It is used for this connection only and is not saved.")
+        };
+        crate::prompt::show_secret(
+            format!("{} — {}", crate::t!("Parola"), rf_win::gvfs::login_target(&root)),
+            Some(msg.to_string()),
+            crate::t!("Parola").to_string(),
+            vec![
+                Button::new(crate::t!("Tamam"), Kind::Primary, move |text, _window, cx| {
+                    let pw = text.unwrap_or_default();
+                    if pw.is_empty() {
+                        return Err(crate::t!("Parola boş olamaz").to_string());
+                    }
+                    let _ = tab.update(cx, |view, cx| view.set_network_share_password(root.clone(), pw, cx));
+                    Ok(())
+                }),
+                Button::cancel(),
+            ],
+            window,
+            cx,
+        );
+    }
+
     /// Linux: disconnects the network place GVfs shows at `dir`, off the UI thread; the tabs in it go Home.
     #[cfg(target_os = "linux")]
     pub(super) fn disconnect_network_place(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
