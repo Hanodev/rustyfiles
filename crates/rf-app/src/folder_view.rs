@@ -4001,6 +4001,12 @@ impl FolderView {
         self.load(cx);
     }
 
+    /// Linux: the password this tab's server accepted, for the share `uri` of that same server.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn share_password(&self, uri: &str) -> Option<String> {
+        self.network_share_password.as_ref().filter(|(root, _)| uri.starts_with(root.as_str())).map(|(_, password)| password.clone())
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         // A phone's folder (any shell folder that is listed): read again in the background and merged, the list and its pictures
         // staying on the screen; asks close together are one reading (see `shell_merge`). Read from nothing, every picture was
