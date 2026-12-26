@@ -268,6 +268,18 @@ impl FolderView {
             fluent_menu::show_context(menu, window.mouse_position(), window, cx);
             return;
         }
+        // Linux: a share of a server has no path before it is connected, so the menus below took a click on one for the background
+        #[cfg(target_os = "linux")]
+        if !background && !self.selected.is_empty() && self.location().path().is_some_and(|p| rf_win::network::server_root(p).is_some()) {
+            let me = cx.entity().downgrade();
+            let mut menu = Menu::default();
+            menu.items.push(Item::action(t!("Aç"), icon(L::FolderOpen), act(&me, |v, _, cx| v.open_from_menu(cx))).hint(crate::keymap_editor::menu_keys("Enter", cx)));
+            if !self.is_picking() && let Some(uri) = self.selected_network_place() {
+                menu.items.extend(self.network_place_rows(uri, &me, cx));
+            }
+            fluent_menu::show_context(menu, window.mouse_position(), window, cx);
+            return;
+        }
         if matches!(self.location(), rf_core::history::Location::Shell { .. }) {
             if shift_down() {
                 self.show_shell_folder_menu(background, cx);
@@ -3440,6 +3452,30 @@ pub(crate) fn shift_down() -> bool {
 }
 
 impl FolderView {
+    /// Linux: the rows that open the network place `uri` elsewhere than here; it is connected first.
+    #[cfg(target_os = "linux")]
+    fn network_place_rows(&self, uri: String, me: &WeakEntity<FolderView>, cx: &App) -> Vec<Item> {
+        let mut rows = Vec::new();
+        let mp = cx.global::<crate::settings::Settings>().menu.clone();
+        let open = |event: fn(Location) -> FolderEvent| {
+            let uri = uri.clone();
+            act(me, move |_, _, cx| cx.emit(FolderEvent::ConnectNetwork(uri.clone(), Some(event))))
+        };
+        if mp.open_in_new_tab {
+            rows.push(Item::action(t!("Yeni sekmede aç"), icon(L::SquarePlus), open(FolderEvent::OpenInNewTab)).hint(crate::keymap_editor::menu_keys("Shift+Enter", cx)));
+        }
+        if mp.open_in_background_tab {
+            rows.push(Item::action(t!("Yeni sekmede arka planda aç"), icon(L::SquarePlus), open(FolderEvent::OpenInBackgroundTab)));
+        }
+        if mp.open_in_new_window {
+            rows.push(Item::action(t!("Yeni pencerede aç"), icon(L::AppWindow), open(FolderEvent::OpenInNewWindow)));
+        }
+        if self.dual {
+            rows.push(Item::action(t!("Diğer panelde aç"), icon(L::Columns2), open(FolderEvent::OpenInOtherPane)));
+        }
+        rows
+    }
+
     /// Right-click in a shell folder (a phone, Libraries…): our menu, filled with the shell's
     /// own commands for the selection or the folder (found by parsing names, as they have no
     /// path). Shift gives the classic menu instead, like elsewhere.
@@ -3456,23 +3492,7 @@ impl FolderView {
             // a computer of the Linux Network view: the rows a folder has for opening elsewhere (no shell adds them there)
             #[cfg(target_os = "linux")]
             if let Some(uri) = self.selected_network_place() {
-                let mp = cx.global::<crate::settings::Settings>().menu.clone();
-                let open = |event: fn(Location) -> FolderEvent| {
-                    let uri = uri.clone();
-                    act(&me, move |_, _, cx| cx.emit(FolderEvent::ConnectNetwork(uri.clone(), Some(event))))
-                };
-                if mp.open_in_new_tab {
-                    menu.items.push(Item::action(t!("Yeni sekmede aç"), icon(L::SquarePlus), open(FolderEvent::OpenInNewTab)).hint(crate::keymap_editor::menu_keys("Shift+Enter", cx)));
-                }
-                if mp.open_in_background_tab {
-                    menu.items.push(Item::action(t!("Yeni sekmede arka planda aç"), icon(L::SquarePlus), open(FolderEvent::OpenInBackgroundTab)));
-                }
-                if mp.open_in_new_window {
-                    menu.items.push(Item::action(t!("Yeni pencerede aç"), icon(L::AppWindow), open(FolderEvent::OpenInNewWindow)));
-                }
-                if self.dual {
-                    menu.items.push(Item::action(t!("Diğer panelde aç"), icon(L::Columns2), open(FolderEvent::OpenInOtherPane)));
-                }
+                menu.items.extend(self.network_place_rows(uri, &me, cx));
             }
             // (Windows' own "Pin to quick access" pins into File Explorer, not into our sidebar: issue 4348)
             if cx.global::<crate::settings::Settings>().menu.pin && let Some(computer) = computer_to_pin(&self.selection_shell()) {
