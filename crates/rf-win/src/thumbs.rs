@@ -562,9 +562,13 @@ fn shell_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
     }
     // A folder's preview is the folder drawn with its first pictures in it, on a transparent ground. For some folders (a hidden one,
     // some with programs' pictures in them) the shell hands it over with no alpha at all, and it came out as a black square with the
-    // folder in it; for others it hands over a small icon in the middle of a big empty picture (see `is_folder_preview`). Such a
-    // folder gets its icon instead.
+    // folder in it; for others it hands over a small icon in the middle of a big empty picture (see `is_folder_preview`). The first
+    // is often only the copy Windows keeps, written down as a picture without alpha, while a new one is right (issue 4116); so a new
+    // one is asked for once, and only a folder that has none gets its icon instead.
     if folder && !icon && r.as_ref().is_ok_and(|b| !is_folder_preview(b)) {
+        if let Some(b) = remade_folder_preview(&factory, thumb_px) {
+            return Ok(b);
+        }
         let hbmp = get_icon()?;
         let r = hbitmap_to_bgra(hbmp, true);
         unsafe {
@@ -573,6 +577,25 @@ fn shell_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
         return r;
     }
     r
+}
+
+/// A folder's preview made anew, not taken from the copy Windows keeps. The new one takes that copy's place, so the next request (and
+/// the next start) gets it at once. `None` when the new one is no preview either ([`is_folder_preview`]).
+fn remade_folder_preview(factory: &IShellItemImageFactory, size: u32) -> Option<Bgra> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::{IShellItem, IThumbnailCache, LocalThumbnailCache, WTS_FORCEEXTRACTION};
+    use windows::core::Interface;
+    let item: IShellItem = factory.cast().ok()?;
+    let mut shared = None;
+    // SAFETY: COM is up on this thread (`shell_image`), and `shared` outlives the call that fills it.
+    unsafe {
+        let cache: IThumbnailCache = CoCreateInstance(&LocalThumbnailCache, None, CLSCTX_INPROC_SERVER).ok()?;
+        cache.GetThumbnail(&item, size, WTS_FORCEEXTRACTION, Some(&mut shared), None, None).ok()?;
+    }
+    let shared = shared?;
+    // SAFETY: the bitmap stays `shared`'s, which is alive until it was read, and it is not deleted here.
+    let b = hbitmap_to_bgra(unsafe { shared.GetSharedBitmap() }.ok()?, true).ok()?;
+    is_folder_preview(&b).then_some(b)
 }
 
 /// Whether a picture the shell gave when asked for a folder's preview is one: the folder drawn large, on a see-through ground.
@@ -1101,7 +1124,8 @@ pub fn has_own_picture(name: &str) -> bool {
 
 // Pictures kept under 4 and 5 had the colours of straight-alpha icons divided by their alpha a second time.
 const KEPT_ICON: u8 = 6;
-const KEPT_FOLDER: u8 = 7;
+// Folders kept under 7 could be the plain folder, where the shell had kept their preview without alpha (issue 4116).
+const KEPT_FOLDER: u8 = 9;
 // Videos kept under 1 that start black had Windows' choice: the player's icon, or the same intro on every episode (issue 5878).
 const KEPT_VIDEO: u8 = 8;
 
@@ -1512,6 +1536,21 @@ impl ThumbPool {
 #[cfg(test)]
 mod tests {
     /// A size that wraps in 32 bits is refused, not read into a buffer of what is left of it.
+    /// Issue 4116: a folder's preview can be made anew when the copy Windows keeps is no preview.
+    #[test]
+    fn a_folders_preview_can_be_made_anew() {
+        crate::shell::ensure_com();
+        let dir = std::env::temp_dir().join(format!("rf-remade-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbImage::from_pixel(64, 48, image::Rgb([200, 40, 40])).save(dir.join("a.png")).unwrap();
+        let w = crate::wide::wide(&dir);
+        let factory: windows::Win32::UI::Shell::IShellItemImageFactory =
+            unsafe { windows::Win32::UI::Shell::SHCreateItemFromParsingName(windows::core::PCWSTR(w.as_ptr()), None) }.unwrap();
+        let made = super::remade_folder_preview(&factory, 256);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(made.is_some_and(|b| super::is_folder_preview(&b)));
+    }
+
     #[test]
     fn a_picture_too_big_for_its_size_to_be_counted_is_refused() {
         assert_eq!(super::bgra_bytes(256, 256), Some(262_144));
