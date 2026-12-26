@@ -731,8 +731,7 @@ impl FolderView {
             v.push(Item::action(t!("Dosya konumunu aç"), icon(L::FolderOpen), act(me, move |v, _, cx| v.show_location(&p, cx))));
         }
         v.push(Item::Separator);
-        let server_root = dir_is_server_root(dir);
-        if mp.copy_path && !server_root {
+        if mp.copy_path {
             // the same in quotation marks, as File Explorer's "Copy as path" gives it, beside the row (discussion 1033: pasting into a
             // terminal a path with a space in it; Ctrl+Alt+C did it already, but nothing in the menu said so)
             v.push(
@@ -2427,10 +2426,6 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
 /// opened like a folder (its top level is the archive file itself). A folder that is only named like an archive is a plain folder.
 /// The menus leave their terminal rows out where this is false, and the two launchers below ask it again, so that the toolbar
 /// button, the shortcut and the command palette do nothing there. It asks the disk only for a name that looks like an archive's.
-fn dir_is_server_root(dir: &std::path::Path) -> bool {
-    rf_win::network::server_root(dir).is_some()
-}
-
 pub(crate) fn can_open_terminal(dir: &std::path::Path) -> bool {
     !rf_win::ftp::is_remote(dir) && rf_win::network::server_root(dir).is_none() && crate::archive_view::split(dir).is_none()
 }
