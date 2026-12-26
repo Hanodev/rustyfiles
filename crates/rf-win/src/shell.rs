@@ -279,6 +279,12 @@ fn is_app_missing(hr: u32) -> bool {
     matches!(hr, 0x8004_01F5 | 0x8007_0483)
 }
 
+/// The extension Windows' association lookup uses for `path`: `.txt`, or `.gitignore` for a name that is only a dotfile (issue
+/// 6187: it has its own type, not an empty one).
+fn assoc_ext(path: &Path) -> String {
+    format!(".{}", rf_core::openrules::type_ext(path).unwrap_or_default())
+}
+
 /// Whether `path` is a file of a type Windows knows nothing about: no program name, no command line and no delegate for "open"
 /// (asked without Windows' fallback for unknown types), and no class of its own. Anything that is not a file (a folder, an
 /// address) keeps the shell's own "open".
@@ -292,7 +298,7 @@ fn no_app_opens(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
-    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_else(|| ".".to_string());
+    let ext = assoc_ext(path);
     let ext_w = wide(&ext);
     let has = |what: ASSOCSTR| {
         let mut buf = [0u16; 1024];
@@ -834,6 +840,10 @@ fn chosen_admin_terminal(chosen: &str, dir: &Path) -> Option<(String, String)> {
     let args = match name.as_str() {
         "powershell.exe" | "pwsh.exe" => vec!["-NoExit".into(), "-Command".into(), ps_go_to(&d)],
         // (always in quotes: cmd reads its line itself, and an `&` in a folder's name without a space ended the `cd` and began a command)
+        // cmd puts a variable's value in for `%NAME%` even between quotes, and a value can bring quotes of its own (`%CMDCMDLINE%`): a
+        // folder so named could run a command as administrator. There is no way to write the sign there, so such a folder opens in
+        // Windows Terminal or PowerShell (reported privately).
+        "cmd.exe" if d.contains('%') => return None,
         "cmd.exe" => return Some((chosen.to_string(), format!("/K cd /d \"{d}\""))),
         _ => terminal_dir_args(&name, &d, false),
     };
@@ -1213,6 +1223,14 @@ mod tests {
         }
     }
 
+    /// Issue 6187: a name that is only a dot and a word (`.gitignore`) asks Windows for its own type, not for an empty one.
+    #[test]
+    fn a_dotfile_is_looked_up_by_its_own_extension() {
+        assert_eq!(super::assoc_ext(Path::new(r"C:\x\notes.txt")), ".txt");
+        assert_eq!(super::assoc_ext(Path::new(r"C:\x\.gitignore")), ".gitignore");
+        assert_eq!(super::assoc_ext(Path::new(r"C:\x\README")), ".");
+    }
+
     /// Issue 5595: only what SmartScreen can ask about lets the shell show its own window on a plain open; a plain
     /// document keeps SEE_MASK_FLAG_NO_UI, so a missing program is not said twice (issue 1520).
     #[test]
@@ -1259,6 +1277,10 @@ mod tests {
         std::fs::write(&text, b"x").unwrap();
         assert!(super::no_app_opens(&unknown));
         assert!(!super::no_app_opens(&text), "Notepad opens .txt on every Windows");
+        // a name that is only an extension is of that type for Windows (".gitignore", issue 6187)
+        let dot = dir.join(".txt");
+        std::fs::write(&dot, b"x").unwrap();
+        assert!(!super::no_app_opens(&dot), "a file named .txt is a text file");
         // a program runs itself and a shortcut opens its target: neither is a type nothing opens (the 1.1.3 test package showed
         // "Pick an app" for an .exe)
         for name in ["a.exe", "a.bat", "a.cmd", "a.lnk", "a.cpl"] {
@@ -1528,6 +1550,8 @@ mod terminal_tests {
         );
         assert_eq!(super::chosen_admin_terminal("cmd.exe", dir).map(|(_, a)| a), Some(r#"/K cd /d "C:\work dir""#.into()));
         assert_eq!(super::chosen_admin_terminal("cmd", std::path::Path::new(r"C:\a&calc")).map(|(_, a)| a), Some(r#"/K cd /d "C:\a&calc""#.into()), "a name is never a command");
+        assert!(super::chosen_admin_terminal("cmd.exe", std::path::Path::new(r"C:\%CMDCMDLINE%&calc&")).is_none(), "nor is a variable in it");
+        assert!(super::chosen_admin_terminal("pwsh.exe", std::path::Path::new(r"C:\100%")).is_some());
         assert!(super::chosen_admin_terminal("", dir).is_none());
         assert!(super::chosen_admin_terminal("wt.exe", dir).is_none());
     }

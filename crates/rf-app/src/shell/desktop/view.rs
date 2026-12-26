@@ -386,7 +386,8 @@ fn black(a: f32) -> Hsla {
 impl DesktopView {
     /// Whether the wallpaper read last is a running slideshow (the desktop's menu then offers its next picture, issue 206).
     pub(super) fn slideshow_running(&self) -> bool {
-        self.wall_src.as_ref().is_some_and(|w| w.slideshow.is_some_and(|s| s.running))
+        // (with no Explorer nobody tells the state: the background's type stands for it, issue 5384)
+        self.wall_src.as_ref().is_some_and(|w| w.slideshow.map_or(w.kind == rf_core::desktop::wallpaper::BackgroundKind::Slideshow, |s| s.running))
     }
 
     /// What both kinds of view start with: the picture cache, the link to the Status Center, and the channel the worker threads report on.
@@ -1274,6 +1275,8 @@ impl DesktopView {
         let id = it.id.clone();
         let radius = px(self.map.len(6.0 * self.scale_percent() as f32 / 100.0).max(3.0));
         let sel_bg = Hsla { a: label_shadow::SELECTION_ALPHA, ..p.accent };
+        // (an item that was cut is faded until it is pasted, as in the file list and on Explorer's desktop)
+        let dimmed = it.dimmed || (crate::cut_marks::any() && self.path_of(&it.id).is_some_and(|path| crate::cut_marks::is_cut(&path)));
         let mut el = div()
             .id(("dtile", ix + if ghost { 100_000 } else { 0 }))
             .absolute()
@@ -1284,7 +1287,7 @@ impl DesktopView {
             .rounded(radius)
             .border_1()
             .border_color(transparent_black())
-            .when(it.dimmed || look != Look::Normal, |d| d.opacity(match look { Look::Ghost => 0.6, Look::Faded => 0.35, Look::Normal => 0.6 }))
+            .when(dimmed || look != Look::Normal, |d| d.opacity(match look { Look::Ghost => 0.6, Look::Faded => 0.35, Look::Normal => 0.6 }))
             // (no accent bar at the left edge here: that is the file list's mark; on the desktop a selected icon has the quiet fill
             // and outline only, as on Explorer's desktop)
             .when(selected, |d| d.bg(sel_bg).border_color(p.selection_border))

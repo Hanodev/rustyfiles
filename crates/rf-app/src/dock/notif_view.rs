@@ -350,6 +350,13 @@ impl NotifView {
             return;
         }
         let app = AppEntry { name: t.app.clone(), id: t.app_id.clone() };
+        // A notification that was clicked is done with and leaves the list, as in Windows' own (Discord, 2026-12-26). The reader
+        // takes it out before it ends with the panel: it works through what it was asked in order.
+        if self.can_remove()
+            && let Some(l) = &self.live
+        {
+            l.remove(id);
+        }
         self.closing = true;
         cx.background_executor()
             .spawn(async move {
@@ -788,10 +795,12 @@ impl Render for NotifView {
         self.snapshot = snap;
 
         let body = v_flex().size_full().p(px(notif_model::PAD)).gap(px(notif_model::GAP)).opacity(frame.opacity).mt(px(frame.drop_px)).child(header).child(content);
+        let font = super::host::dock_font(cx);
         div()
             .id("notifications-panel")
             .relative()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .when(grown.is_none(), |d| d.bg(fill))
             .children(grown.map(|g| super::grow_view::wash(&g, fill)))
             .children(grown.and_then(|g| super::grow_view::hairline(&g, look.pal)))

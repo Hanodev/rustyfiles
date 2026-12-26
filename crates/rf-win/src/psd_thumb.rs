@@ -259,6 +259,11 @@ fn thumbnail_resource(d: &[u8], bgr: bool) -> Option<RgbaImage> {
     Some(img)
 }
 
+// An 8-bit step spans 257 values. Taking only the high byte biases shadows and highlights (#2171).
+fn to_byte(value: u16) -> u8 {
+    ((u32::from(value) + 128) / 257) as u8
+}
+
 /// The merged image, sampled down to about twice `size` (then resized smoothly to `size` by the caller).
 fn merged(f: &mut File, start: u64, hd: &Header, size: u32, profile: Option<&[u8]>) -> Option<RgbaImage> {
     let bytes = match hd.depth {
@@ -360,7 +365,7 @@ fn merged(f: &mut File, start: u64, hd: &Header, size: u32, profile: Option<&[u8
                 if wide {
                     out[i * 2..i * 2 + 2].copy_from_slice(&value.to_le_bytes());
                 } else {
-                    out[i] = (value >> (8 * (bytes - 1))) as u8;
+                    out[i] = if bytes == 2 { to_byte(value) } else { value as u8 };
                 }
             }
         }
@@ -377,10 +382,10 @@ fn merged(f: &mut File, start: u64, hd: &Header, size: u32, profile: Option<&[u8
         if let Some(rgba) = crate::pane_picture::profile_to_srgb(icc, ow as u32, oh as u32, &out, hd.depth) {
             return RgbaImage::from_raw(ow as u32, oh as u32, rgba);
         }
-        // A damaged profile should still show the original high-byte preview.
+        // A damaged profile should give the same preview as an untagged image.
         if wide {
             for i in 0..out.len() / 2 {
-                out[i] = out[2 * i + 1];
+                out[i] = to_byte(u16::from_le_bytes([out[2 * i], out[2 * i + 1]]));
             }
             out.truncate(out.len() / 2);
         }
@@ -406,6 +411,17 @@ fn row_sample(row: &[u8], bytes: usize, x: usize, width: usize) -> u16 {
     let source = row.len() / bytes;
     if source == width {
         return if bytes == 1 { row[x] as u16 } else { be16(&row[2 * x..]) };
+    }
+    // A 16-bit column can straddle two output pixels. Split its weight
+    // instead of rounding both boundaries before the profile transform.
+    if bytes == 2 && source % width != 0 {
+        let (a, b) = (x * source, (x + 1) * source);
+        let (lo, hi) = (a / width, (b - 1) / width);
+        let middle: u64 = row[(lo + 1) * 2..hi * 2].chunks_exact(2).map(|v| u64::from(be16(v))).sum();
+        let sum = u64::from(be16(&row[2 * lo..])) * ((lo + 1) * width - a) as u64
+            + middle * width as u64
+            + u64::from(be16(&row[2 * hi..])) * (b - hi * width) as u64;
+        return ((sum + source as u64 / 2) / source as u64) as u16;
     }
     let edge = |i| (i * source + width / 2) / width;
     let (start, end) = (edge(x), edge(x + 1));
@@ -500,6 +516,16 @@ mod tests {
         assert_eq!(row_sample(&row, 1, 1, 2), 178);
         assert_eq!(row_sample(&[0, 255, 1, 1], 2, 0, 1), 256);
         assert_eq!(row_sample(&vec![255; 600_000], 2, 0, 1), 65535);
+    }
+
+    #[test]
+    fn a_shared_16_bit_column_contributes_to_both_pixels() {
+        let row = [0, 0, 255, 255, 0, 0];
+        assert_eq!(row_sample(&row, 2, 0, 2), 21845);
+        assert_eq!(row_sample(&row, 2, 1, 2), 21845);
+        let white = vec![255; 600_000];
+        assert_eq!(row_sample(&white, 2, 0, 7), 65535);
+        assert_eq!(row_sample(&white, 2, 6, 7), 65535);
     }
 
     #[test]
@@ -615,9 +641,14 @@ mod tests {
                     // Same high byte, distinct low bytes. Truncating before a linear-to-sRGB
                     // transform would incorrectly produce black for both samples.
                     let first = v.len() - 36;
-                    v[first..first + 4].copy_from_slice(&[0, 0, 0, 255]);
+                    v[first..first + 6].copy_from_slice(&[0, 0, 0, 255, 255, 0]);
                 }
                 let img = decode(&v).unwrap();
+                if depth == 16 && untagged {
+                    assert_eq!(img.get_pixel(0, 0)[0], 0);
+                    assert_eq!(img.get_pixel(1, 0)[0], 1);
+                    assert_eq!(img.get_pixel(2, 0)[0], 254);
+                }
                 if depth == 16 && !untagged {
                     assert!(img.get_pixel(0, 0)[0] <= 2);
                     assert!(img.get_pixel(1, 0)[0].abs_diff(13) <= 2);

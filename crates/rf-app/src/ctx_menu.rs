@@ -54,6 +54,52 @@ const HIDDEN_VERBS: &[&str] = &[
 
 type Me = WeakEntity<FolderView>;
 
+#[cfg(windows)]
+static BRIDGE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Bridge registers its versioned install folder in App Paths. Look it up once off the UI thread
+/// so opening the menu never waits for the registry or for the executable on disk.
+#[cfg(windows)]
+pub(crate) fn find_bridge() {
+    use rf_win::dock::pins::{Disk, RealDisk};
+    if let Some(exe) = RealDisk.registered("Adobe Bridge.exe")
+        && exe.is_absolute() && exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Adobe Bridge.exe")) && exe.is_file()
+    {
+        let _ = BRIDGE.set(exe);
+    }
+}
+
+#[cfg(windows)]
+fn bridge_file(items: &[PathBuf], single_dir: bool, in_archive: bool) -> Option<&PathBuf> {
+    let [file] = items else { return None };
+    (!single_dir && !in_archive && file.is_absolute() && !rf_win::ftp::is_remote(file)).then_some(file)
+}
+
+// A search can have a root and a library a save folder. Neither is the folder on screen.
+// Use cached drive information and names only, even for a possible split archive.
+#[cfg(windows)]
+fn bridge_folder(location: &Location, local: impl FnOnce(char) -> bool) -> Option<&PathBuf> {
+    use std::path::{Component, Prefix};
+    let Location::Path(dir) = location else { return None };
+    let Some(Component::Prefix(prefix)) = dir.components().next() else { return None };
+    let Prefix::Disk(letter) = prefix.kind() else { return None };
+    (dir.is_absolute() && local(letter as char) && !dir.ancestors().any(crate::archive_view::may_be_archive_name)).then_some(dir)
+}
+
+#[cfg(windows)]
+fn bridge_row(me: &Me, exe: &'static PathBuf, path: PathBuf) -> Item {
+    Item::action(t!("Adobe Bridge'de aç"), icon(L::Images), act(me, move |_, _, cx| {
+        let path = path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { std::process::Command::new(exe).arg(path).spawn() }).await;
+            if let Err(e) = result {
+                let _ = this.update(cx, |v, cx| v.show_error(format!("Adobe Bridge: {e}"), cx));
+            }
+        })
+        .detach();
+    }))
+}
+
 /// A menu action that runs on the folder view.
 fn act(me: &Me, f: impl Fn(&mut FolderView, &mut Window, &mut Context<FolderView>) + 'static) -> impl Fn(&mut Window, &mut App) + 'static {
     let me = me.clone();
@@ -655,6 +701,12 @@ impl FolderView {
                 click: None,
             });
         }
+        #[cfg(windows)]
+        if mp.open_in_bridge && let Some(exe) = BRIDGE.get()
+            && let Some(file) = bridge_file(items, single_dir, in_archive)
+        {
+            v.push(bridge_row(me, exe, file.clone()));
+        }
         if explorer_theme && (crate::ops::cloud_clipboard() || rf_win::clipboard::can_paste()) {
             v.push(
                 Item::action(
@@ -1137,6 +1189,12 @@ impl FolderView {
                 let folder = dir.to_path_buf();
                 v.push(Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), move |_, cx| crate::ops::copy_folder_name(&folder, cx)));
             }
+        }
+        #[cfg(windows)]
+        if mp.open_in_bridge && let Some(exe) = BRIDGE.get()
+            && let Some(folder) = bridge_folder(self.location(), |letter| self.has_local_drive(letter, cx))
+        {
+            v.push(bridge_row(me, exe, folder.clone()));
         }
         if mp.disk_usage && !self.is_search() && !crate::archive_view::is_browsable_path(dir) && !rf_win::ftp::is_remote(dir) {
             let d = dir.to_path_buf();
@@ -2795,6 +2853,14 @@ fn pin_kind(items: &[PathBuf], single_dir: bool) -> Option<bool> {
     }
 }
 
+/// The path "Pin to sidebar" keeps for a selection in a shell folder: a single computer of the Network folder (`\\nas`), which opens as
+/// a path. A device there (a router) is no folder and has no such path, so it gets no row (issue 4348). Pure.
+fn computer_to_pin(items: &[rf_win::shellfolder::ShellChild]) -> Option<PathBuf> {
+    let [item] = items else { return None };
+    let path = PathBuf::from(&item.parsing);
+    (item.is_folder && rf_win::network::server_root(&path).is_some()).then_some(path)
+}
+
 /// A title without a one-letter access key in brackets at its end ("Bandizip (B)" -> "Bandizip"), with the `&` already gone. Pure.
 fn strip_bracket_key(title: &str) -> &str {
     let t = title.trim_end();
@@ -2820,6 +2886,38 @@ fn tidy_separators(items: Vec<Item>) -> Vec<Item> {
         out.pop();
     }
     out
+}
+
+#[cfg(all(test, windows))]
+mod bridge_tests {
+    use super::{Location, bridge_file, bridge_folder};
+    use std::path::PathBuf;
+
+    #[test]
+    fn bridge_background_only_offers_the_current_local_folder() {
+        let local = |letter: char| letter == 'D';
+        let folder = PathBuf::from(r"D:\照片 2026");
+        assert_eq!(bridge_folder(&Location::Path(folder.clone()), local), Some(&folder));
+        assert!(bridge_folder(&Location::Search { root: folder.clone(), query: "jpg".into() }, local).is_none());
+        assert!(bridge_folder(&Location::Library { file: folder, name: "Photos".into() }, local).is_none());
+        assert!(bridge_folder(&Location::Home, local).is_none());
+        for path in [r"D:relative", r"Z:\mapped", r"\\host\share", "ftp://host/a", "sftp://host/b",
+            r"D:\photos.ZIP", r"D:\photos.7z\inside", r"D:\photos.001\inside"] {
+            assert!(bridge_folder(&Location::Path(path.into()), local).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn bridge_only_takes_one_file_on_disk() {
+        let file = PathBuf::from(r"C:\Photos\测试 选中.avif");
+        let one = std::slice::from_ref(&file);
+        assert_eq!(bridge_file(one, false, false), Some(&file));
+        assert!(bridge_file(one, true, false).is_none());
+        assert!(bridge_file(one, false, true).is_none());
+        assert!(bridge_file(&[], false, false).is_none());
+        assert!(bridge_file(&[file.clone(), file], false, false).is_none());
+        assert!(bridge_file(&[PathBuf::from("sftp://host/a.nef")], false, false).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -3351,6 +3449,31 @@ impl FolderView {
         let mut menu = Menu::default();
         if !background {
             menu.quick.push(Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))));
+            // a computer of the Linux Network view: the rows a folder has for opening elsewhere (no shell adds them there)
+            #[cfg(target_os = "linux")]
+            if let Some(uri) = crate::folder_view::network_place(&self.selection_shell()) {
+                let mp = cx.global::<crate::settings::Settings>().menu.clone();
+                let open = |event: fn(Location) -> FolderEvent| {
+                    let uri = uri.clone();
+                    act(&me, move |_, _, cx| cx.emit(FolderEvent::ConnectNetwork(uri.clone(), Some(event))))
+                };
+                if mp.open_in_new_tab {
+                    menu.items.push(Item::action(t!("Yeni sekmede aç"), icon(L::SquarePlus), open(FolderEvent::OpenInNewTab)).hint(crate::keymap_editor::menu_keys("Shift+Enter", cx)));
+                }
+                if mp.open_in_background_tab {
+                    menu.items.push(Item::action(t!("Yeni sekmede arka planda aç"), icon(L::SquarePlus), open(FolderEvent::OpenInBackgroundTab)));
+                }
+                if mp.open_in_new_window {
+                    menu.items.push(Item::action(t!("Yeni pencerede aç"), icon(L::AppWindow), open(FolderEvent::OpenInNewWindow)));
+                }
+                if self.dual {
+                    menu.items.push(Item::action(t!("Diğer panelde aç"), icon(L::Columns2), open(FolderEvent::OpenInOtherPane)));
+                }
+            }
+            // (Windows' own "Pin to quick access" pins into File Explorer, not into our sidebar: issue 4348)
+            if cx.global::<crate::settings::Settings>().menu.pin && let Some(computer) = computer_to_pin(&self.selection_shell()) {
+                menu.items.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(&me, move |v, _, cx| v.pin(computer.clone(), cx))));
+            }
             menu.items.push(Item::Sub { hint: None, mnemonic: None, label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None });
         } else {
             // view, sort and group on the folder background, as in a disk folder (issue 1084: a phone's folder had no way to sort)
@@ -3622,6 +3745,32 @@ mod pin_tests {
         assert_eq!(pin_kind(&p(r"C:\Users\me\Desktop\Projects.LNK"), false), Some(true));
         assert_eq!(pin_kind(&p(r"C:\Users\me\Desktop\notes.txt"), false), None);
         assert_eq!(pin_kind(&[PathBuf::from("a.lnk"), PathBuf::from("b.lnk")], false), None);
+    }
+
+    /// Issue 4348: a computer in the Network folder had no "Pin to sidebar". One computer gets it; a router, a share and several
+    /// computers do not.
+    #[cfg(windows)]
+    #[test]
+    fn a_single_network_computer_can_be_pinned() {
+        use super::computer_to_pin;
+        use rf_win::shellfolder::ShellChild;
+        let item = |parsing: &str, is_folder: bool| ShellChild {
+            name: String::new(),
+            parsing: parsing.into(),
+            is_folder,
+            fs_path: None,
+            size: None,
+            modified_ms: None,
+            created_ms: None,
+        };
+        let pc = item(r"\\tsclient", true);
+        let router = item(r"::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}\Provider\Microsoft.Networking.SSDP//uuid:0", false);
+        assert_eq!(computer_to_pin(std::slice::from_ref(&pc)), Some(PathBuf::from(r"\\tsclient")));
+        assert_eq!(computer_to_pin(&[router]), None);
+        assert_eq!(computer_to_pin(&[item(r"\\nas", false)]), None, "not a folder");
+        assert_eq!(computer_to_pin(&[item(r"\\nas\media", true)]), None, "a share is not a computer");
+        assert_eq!(computer_to_pin(&[pc.clone(), pc]), None);
+        assert_eq!(computer_to_pin(&[]), None);
     }
 }
 

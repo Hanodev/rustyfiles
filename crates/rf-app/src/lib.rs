@@ -59,6 +59,7 @@ mod hyperdrive;
 mod hd_history;
 mod downloads_view;
 mod archive_dialog;
+mod archive_collision;
 mod new_folders;
 mod tc_confirm;
 mod archive_view;
@@ -183,6 +184,7 @@ mod quick_commands;
 mod quick_jump;
 mod quick_search;
 mod quicklook;
+mod recent_tab_list;
 mod glass_preset;
 mod run_mode;
 #[cfg(windows)]
@@ -834,6 +836,8 @@ pub(crate) fn activate_main_services(cx: &mut App) {
     // Ferry (off until the user turns it on): only the main process listens
     ferry::init(cx);
     cx.background_spawn(async { crate::admin_helper::check_version() }).detach();
+    #[cfg(windows)]
+    cx.background_spawn(async { ctx_menu::find_bridge() }).detach();
 }
 
 fn open_main_window_handle(
@@ -1097,9 +1101,57 @@ fn launch_arg_path(arg: &str, cwd: Option<&std::path::Path>) -> String {
     full.to_string_lossy().into_owned()
 }
 
-/// `launch_arg_path` read from this launch's own folder.
+/// `launch_arg_path` read from this launch's own folder, with the folders' own names.
 fn full_launch_path(arg: &str) -> String {
-    launch_arg_path(arg, std::env::current_dir().ok().as_deref())
+    in_own_names(launch_arg_path(arg, std::env::current_dir().ok().as_deref()))
+}
+
+/// A path another program hands over in its short form (`C:\WORK\AAAAAA~1`), written with the items' own names: programs that cannot
+/// go past 260 characters pass a deep folder that way, and the address bar then showed the short names (issue 6224). Asks the disk,
+/// only about a path with a `~`, and with a limit: a share that does not answer keeps the path as it came.
+fn in_own_names(path: String) -> String {
+    let b = path.as_bytes();
+    let full = path.starts_with(r"\\") || (b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
+    if !full || !path.contains('~') {
+        return path;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let short = PathBuf::from(&path);
+    std::thread::spawn(move || {
+        let _ = tx.send(rf_win::wide::long_names(&[short]).remove(0));
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+        Ok(long) => long.to_string_lossy().into_owned(),
+        Err(_) => path,
+    }
+}
+
+#[cfg(all(test, windows))]
+mod own_names_tests {
+    use super::in_own_names;
+
+    /// Issue 6224: a program that handed over `AAAAAA~1` got a window whose address bar said just that.
+    #[test]
+    fn a_short_path_opens_under_the_folders_own_names() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let dir = std::env::temp_dir().join(format!("rf-own-names-{}", std::process::id()));
+        let deep = dir.join("a folder with a long name").join("another one inside it");
+        std::fs::create_dir_all(&deep).unwrap();
+        let wide: Vec<u16> = deep.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: `wide` is NUL-terminated and the buffer is as long as it is said to be.
+        let n = unsafe { windows::Win32::Storage::FileSystem::GetShortPathNameW(windows::core::PCWSTR(wide.as_ptr()), Some(&mut buf)) } as usize;
+        let short = std::ffi::OsString::from_wide(&buf[..n]).to_string_lossy().into_owned();
+        // (a volume can be set not to make short names: nothing to test there)
+        if short.contains('~') {
+            let long = in_own_names(short);
+            assert!(long.ends_with(r"\a folder with a long name\another one inside it"), "{long}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        for as_it_is in [r"C:\no such folder here\AAAAAA~1", "~", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", r"D:\Photos"] {
+            assert_eq!(in_own_names(as_it_is.to_string()), as_it_is);
+        }
+    }
 }
 
 /// Whether a plain folder launch is handed to the running instance before the rest of the start-up: the settings, logging, the
@@ -1116,7 +1168,7 @@ fn hands_over_early(multi_instance: bool, default_file_manager: bool, is_dir: Op
 /// there, with its guard).
 fn early_handover() -> bool {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(message) = plain_folder_launch(&args) else { return false };
+    let Some(message) = plain_folder_launch(&args).map(in_own_names) else { return false };
     let multi = std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some();
     let default_file_manager = !multi && rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES);
     let is_dir = if multi || default_file_manager { None } else { is_dir_bounded(PathBuf::from(&message), std::time::Duration::from_secs(2)) };
@@ -1433,6 +1485,9 @@ fn run_ui(interface: rf_ui::Interface, launch: impl FnOnce(&mut App) + 'static) 
         start_mark("app running");
         settings::follow_system_motion(cx);
         rf_ui::init(cx, interface);
+        // The pointer hides while text is typed into a field and at no other key: Space, a letter or a shortcut pressed over a file
+        // list took it away until the mouse moved, with nothing typed anywhere (issue 6179).
+        cx.set_cursor_hide_mode(gpui::CursorHideMode::OnTextInput);
         launch(cx);
     });
 }
@@ -1464,6 +1519,15 @@ pub fn main() {
     if std::env::args().nth(1).as_deref() == Some(rf_win::desktop::shared_delete::ARG) {
         let rest: Vec<String> = std::env::args().skip(2).collect();
         std::process::exit(rf_win::desktop::shared_delete::helper_main(&rest));
+    }
+    // `--release-taskbar-autohide`: started by the beside-guard after the Dock dies (issue 4697), puts the user's own
+    // taskbar auto-hide value back and exits before the single-instance wait or any window is opened.
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some(rf_win::taskbar_autohide::RELEASE_ARG) {
+        if let Some(dir) = settings::app_dir() {
+            rf_win::taskbar_autohide::release(&dir);
+        }
+        return;
     }
     start_mark("main");
     shell::timing::mark("main");
@@ -1651,7 +1715,10 @@ pub fn main() {
     // Win+E starting a fresh process opens where File Explorer is set to open (This PC or Home).
     let arg = if win_e { Some(workspace::win_e_place().to_string()) } else { arg };
     // a relative folder is read from here, not from the running window it may be handed to (issue 5696)
+    // (the folder exactly as it was given, when that was a short form: the shell asks for a selection under that name, see `shell_select`)
+    let short_dir = arg.clone().filter(|a| a.contains('~'));
     let arg = arg.map(|a| full_launch_path(&a));
+    let short_dir = short_dir.filter(|a| arg.as_ref().is_some_and(|own| own != a));
     // several folders on the command line (issue 125): a first one that is gone (moved, renamed) is passed over, not handed to Explorer
     // with its error, and the first one that is there opens instead; `first_taken` is how many arguments that used up
     let mut first_taken = 1;
@@ -1858,7 +1925,8 @@ pub fn main() {
     let shell_select = match &start {
         Some(Location::Path(dir)) if !rf_core::hyperdrive::is_cloud(dir) && select.is_none() && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && std::env::var_os("RUSTYFILES_INSTANCE").is_none() && rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES) => {
             let (tx, rx) = std::sync::mpsc::channel();
-            let dir = dir.clone();
+            // (the shell finds the window only by the ID list of the name it gave: a short form stays one here, issue 6224)
+            let dir = short_dir.map_or_else(|| dir.clone(), PathBuf::from);
             std::thread::spawn(move || {
                 let _ = tx.send(rf_win::shell_window::wait_for_select(&dir, SHELL_SELECT_WAIT));
             });
@@ -1867,7 +1935,7 @@ pub fn main() {
         _ => None,
     };
     let shell_selected = move |rx: std::sync::mpsc::Receiver<Option<PathBuf>>| {
-        rx.recv_timeout(SHELL_SELECT_WAIT + std::time::Duration::from_secs(1)).ok().flatten().map(|f| format!("{}{}", workspace::SELECT_HERE_PREFIX, f.display()))
+        rx.recv_timeout(SHELL_SELECT_WAIT + std::time::Duration::from_secs(1)).ok().flatten().map(|f| format!("{}{}", workspace::SELECT_HERE_PREFIX, in_own_names(f.to_string_lossy().into_owned())))
     };
 
     // Single instance: a second launch opens its folder as a tab in the running window.
@@ -2116,6 +2184,8 @@ pub fn main() {
         // folder sizes survive a restart (shown at once, measured again when asked for)
         if let Some(d) = settings::local_data_dir() {
             rf_win::foldersize::shared_cache().persist(d.join("foldersizes.bin"));
+            // each drive's Recycle Bin size survives a restart (checked against the bin folder's time before use)
+            rf_win::fastrecycle::set_cache_file(d.join("recycle-bins.tsv"));
         }
         match pick.clone() {
             // started only to answer a dialog: no main window
@@ -2222,6 +2292,8 @@ pub fn main() {
                 } else {
                     hyperdownload::refresh_host_if_stale();
                 }
+                // (each add-on's `current` folder; installs from before had none)
+                addons::sync_current();
                 // (the windowed add-ons in Start, where a search finds them; installs from before had none)
                 addons::sync_start_entries();
             });
@@ -2310,6 +2382,8 @@ pub fn main() {
         cx.activate(true);
     });
     rf_win::handover::trace("main: event loop ended");
+    rf_win::tray::leave();
+    rf_win::clipboard::flush_on_exit();
     // (the host's process says why it ended when no earlier line did)
     shell::exits::after_run();
     if dock::restart_requested() {

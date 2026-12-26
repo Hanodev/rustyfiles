@@ -501,6 +501,8 @@ pub enum DockPosition {
     #[default]
     Bottom,
     Right,
+    Left,
+    Top,
 }
 
 impl DockPosition {
@@ -508,7 +510,14 @@ impl DockPosition {
         match self {
             Self::Bottom => rf_win::dock::layout::DockEdge::Bottom,
             Self::Right => rf_win::dock::layout::DockEdge::Right,
+            Self::Left => rf_win::dock::layout::DockEdge::Left,
+            Self::Top => rf_win::dock::layout::DockEdge::Top,
         }
+    }
+
+    /// Whether the dock stands on a side edge: its islands are columns, top, middle and bottom.
+    pub fn is_vertical(self) -> bool {
+        self.edge().is_vertical()
     }
 }
 
@@ -619,7 +628,7 @@ pub enum DeletePref {
 pub enum ClickPref {
     #[default]
     Never,
-    /// Only the folder tiles on Home open on one click; folder views keep the double click (issue 3544).
+    /// Only the items on Home open on one click, its recent files too; folder views keep the double click (issue 3544).
     Home,
     Folders,
     Always,
@@ -965,6 +974,8 @@ pub struct MenuPrefs {
     pub group_by: bool,
     /// Show "Show disk usage", there and in a folder's own menu.
     pub disk_usage: bool,
+    /// Offer Adobe Bridge on a file and in an open folder when installed.
+    pub open_in_bridge: bool,
     /// Show "Copy name" there and in an item's menu. It went with `copy_path` before it had a switch and still does, so whoever
     /// turned that one off does not get the row back.
     pub copy_name: bool,
@@ -1006,6 +1017,7 @@ impl Default for MenuPrefs {
             sort: true,
             group_by: true,
             disk_usage: true,
+            open_in_bridge: false,
             copy_name: true,
         }
     }
@@ -1260,7 +1272,8 @@ pub struct Settings {
     /// Where the Open/Save window of other apps opens (issue 1022): centered on the monitor of the app that asked, or at the
     /// top-left of that monitor's work area.
     pub dialog_placement: DialogPlacement,
-    /// Open / Save dialogs start in the active rustyfiles window's folder when the calling app did not explicitly choose one (issue 5544).
+    /// Open / Save dialogs start in the active rustyfiles window's folder ahead of the folder sent by the calling app,
+    /// while still respecting per-app pinned folders (issue 5544).
     /// Off by default to preserve per-app remembered folders.
     pub dialog_auto_jump: bool,
     pub sidebar_open: bool,
@@ -1675,6 +1688,8 @@ pub struct Settings {
     pub selection_fade_ms: u16,
     /// Brief WinUI-style slide and fade transitions when navigating folders or switching tabs (off by default).
     pub folder_animations: FolderAnimPref,
+    /// Those transitions also play on a switch to a tab that is already open (on, as it always was; issue 6109).
+    pub folder_animations_on_tabs: bool,
     /// Extend the Windows File Explorer look to the navigation, toolbar, and file-list appearance.
     pub windows_file_explorer_theme: bool,
     pub menu_material: MenuMaterial,
@@ -1743,6 +1758,8 @@ pub struct Settings {
     /// The tiles of the Grid and the Cards share the whole width of the row instead of leaving a strip empty at its end (off; issue
     /// 3845).
     pub grid_fill_width: bool,
+    /// Center the Grid and Cards columns when they do not fill the row (issue 6027).
+    pub grid_center: bool,
     /// A small play mark on a video's thumbnail in the grid, so that it is told from a picture (issue 452).
     pub video_badge: bool,
     /// The play mark small, in the bottom-left corner of the video's picture instead of large in its middle (off). Discussion 928:
@@ -1923,6 +1940,11 @@ pub struct Settings {
     pub fix_name_characters: bool,
     /// F2 on several items edits their names in place, all at once (issue 435); off: the bulk rename window opens.
     pub rename_several_in_place: bool,
+    /// When several names are edited in place, the box opens with the whole name selected, so a typed name replaces it in every one of
+    /// them and they end up the same name, numbered as File Explorer numbers them. Off: the cursor sits at the end of the name and what
+    /// is typed is added to all of them, the box's own design (issue 435). Off by default: whoever uses `rename_several_in_place`
+    /// already types at the end of the names, and with the whole name selected the same keys would replace them.
+    pub rename_several_select_all: bool,
     /// How F2 numbers several items that were given the same name (issue 5754: a name without the space before the number). " (1)", as
     /// File Explorer writes it, by default.
     pub same_name_number: SameNameNumber,
@@ -1999,6 +2021,9 @@ pub struct Settings {
     /// Ctrl+double-click on a folder opens it in a new tab, as a middle click does (discussion 3256). Off by default: Ctrl+double-
     /// click keeps doing what it did, as in Explorer, until someone turns this on.
     pub ctrl_double_new_tab: bool,
+    /// In dual pane, Ctrl+double-click on a folder opens it in the other pane, and this one stays where it is. With one pane
+    /// `ctrl_double_new_tab` decides, as before. Off by default.
+    pub ctrl_double_other_pane: bool,
     pub double_click_up: bool,
     /// Middle-clicking empty space (or a Details row outside its name when `details_name_only` is on) goes up to the parent folder (#4349). Off by default.
     pub middle_click_up: bool,
@@ -2126,6 +2151,9 @@ pub struct Settings {
     /// A newer version of an installed add-on is installed by itself, once HyperDownload is not downloading anything (the user,
     /// 2026-12-08). Off: the status bar says it is there and one click installs it.
     pub addons_auto_update: bool,
+    /// The add-ons with a window of their own get a shortcut in the Start menu, kept on the installed version (hypertask issue 42 asks
+    /// for a way to turn it off). Off: the ones rustyfiles made there are taken out; the user's own stay.
+    pub addons_in_start: bool,
     /// Each drive in the sidebar says how much of it is used, in numbers ("238 GB / 500 GB"), under its bar. Issue 167.
     pub sidebar_drive_space: bool,
     /// Each drive in the sidebar has its capacity bar under its name (on; discussion 830 asked for a switch to hide them).
@@ -2293,6 +2321,9 @@ pub struct Settings {
     pub dock_maximized_backdrop: DockMaximizedBackdrop,
     /// Keep the chosen backdrop bar active even without a maximised window (still hidden in full screen and while tucked; issue 984).
     pub dock_backdrop_always: bool,
+    /// The three islands are drawn as one Dock: one continuous glass pill behind them while each island keeps its own settings,
+    /// contents and behaviour (Settings › Dock › Dock style, "Tek ada"; issues 1864, 3385).
+    pub dock_unified: bool,
     /// Over the desktop only the islands show (translucent); while a window is maximised the full-width bar is there and the islands
     /// turn opaque (the taskbar behaviour of TranslucentTB's dynamic modes, on the dock's band).
     pub dock_backdrop_hide_maximized: bool,
@@ -2307,6 +2338,11 @@ pub struct Settings {
     /// when this is on and Windows gives it, else the city above, else no weather (see `rf_win::weather_location`). The position is
     /// never stored here or anywhere else.
     pub dock_weather_location: bool,
+    /// Show the dock's weather temperature in Fahrenheit instead of Celsius (off by default, issue 3632).
+    pub dock_weather_fahrenheit: bool,
+    /// Colorize the left island's weather icon (sun, moon, rain, snow) and temperature readout by condition and temperature (off by default).
+    #[serde(default)]
+    pub dock_weather_colors: bool,
     /// The dock's logo opens our own Start panel and its search field our own search (on). Off: the old behaviour, the logo sends the
     /// Windows key and the field opens the quick search window.
     pub dock_own_start: bool,
@@ -2353,6 +2389,8 @@ pub struct Settings {
     /// The left and the right island are as tall as the middle one (off: they are lower, as they always were). While the dock is thin
     /// under a maximised window all three are the thin height either way.
     pub dock_side_tall: bool,
+    /// Draw Start, search and the other leading controls in the app island (issue 1939).
+    pub dock_merge_left: bool,
     /// When on (default), the left and right islands follow `dock_size`; when off, they use `dock_side_size` independently.
     pub dock_side_same: bool,
     /// Independent scale for the left and right islands in percent (75..=150; used when `dock_side_same` is false).
@@ -2445,6 +2483,9 @@ pub struct Settings {
     /// Pinned apps that are not running stand in the left island, as launchers; the middle one holds the running apps (off). Issue 137:
     /// "I would like to see apps pinned appearing on the left dock when they are not open".
     pub dock_pins_left: bool,
+    /// Custom width (dock units) set by dragging the left island's edge (`0.0`: automatic width).
+    #[serde(default)]
+    pub dock_left_width: f32,
     /// The bottom dock's apps beside Start and search instead of in the middle of the screen, as on Windows 10 (off). Issue 2004;
     /// the layout is vtinev's, from pull request 2021.
     pub dock_apps_left: bool,
@@ -2511,8 +2552,14 @@ pub struct Settings {
     /// The distance of the islands from the edge the dock stands at, in logical px (0 to 16; issue 4359). 4 is the dock's own;
     /// 0 stands flush with the screen edge.
     pub dock_edge_gap: u8,
+    /// The gap between two icons of the middle island in logical px (issue 3197). 10 is the dock's own, so nothing changes for
+    /// anyone who does not choose another.
+    pub dock_icon_gap: u8,
     /// The size of the window previews over the Dock's icons, in percent of the normal (issue 463): 80, 100, 130 or 160.
     pub dock_preview_size: u8,
+    /// How long the hover preview stays after the pointer leaves the icon or the preview, in ms (220 to 500; default 300; issue 6202).
+    /// Clamped above `SWAP_MS` (200) where it is applied so an open preview does not close before a swap.
+    pub dock_preview_close_ms: u16,
     /// Hover previews open closer to the Dock's glass (off by default).
     pub dock_preview_near: bool,
     /// Apps never shown in the dock: program file names or app names, separated by commas (the same request).
@@ -2552,7 +2599,7 @@ pub struct Settings {
     pub dock_magnify: DockMagnify,
     /// Resting the pointer on a running app's icon in the dock shows a preview of its windows (on; the dock itself is opt-in). Off: nothing.
     pub dock_hover_previews: bool,
-    /// HyperIsland (notes/design/2026-12-13-hyperisland.md): the middle island grows upwards for a moment when the volume, the
+    /// HyperIsland (notes/design/2026-12-13-hyperisland.md): a capsule rises above the middle island for a moment when the volume, the
     /// brightness, a headset, the charger, the keyboard language or a drive changes. Off by default (a new setting), its own switch.
     pub dock_hyperisland: bool,
     /// HyperIsland also says whether Caps Lock, Num Lock or Scroll Lock is on when its key is pressed (off).
@@ -2624,6 +2671,9 @@ pub struct Settings {
     /// With a dock on every monitor: the Recycle Bin and Downloads on the main screen's dock only, so they are not repeated on
     /// every screen. The two hide switches above still apply to the main dock. Off by default.
     pub dock_places_main_only: bool,
+    /// With a dock on every monitor: the window of an app started from a dock is moved to that dock's screen when it opens on
+    /// another one (issue 5627). Off by default: a program that remembers its place keeps it, and issue 1644 asked for that.
+    pub dock_open_on_clicked_monitor: bool,
     /// The Dock also shows the windows of the other virtual desktops, as Windows' taskbar can (issue 5261); a click goes to the
     /// window's desktop. Off by default: only the desktop the user is on.
     pub dock_all_desktops: bool,
@@ -3025,6 +3075,7 @@ impl Default for Settings {
             animations: AnimPref::System,
             selection_fade_ms: default_selection_fade_ms(),
             folder_animations: FolderAnimPref::Off,
+            folder_animations_on_tabs: true,
             windows_file_explorer_theme: false,
             menu_material: MenuMaterial::default(),
             compact_window: false,
@@ -3046,6 +3097,7 @@ impl Default for Settings {
             tile_name_lines: 2,
             tile_size_line: false,
             grid_fill_width: false,
+            grid_center: false,
             video_badge: true,
             video_badge_corner: false,
             thumb_app_badge: false,
@@ -3127,6 +3179,7 @@ impl Default for Settings {
             warn_extension_change: true,
             fix_name_characters: true,
             rename_several_in_place: false,
+            rename_several_select_all: false,
             same_name_number: SameNameNumber::Spaced,
             rename_new_item: true,
             rename_arrows: false,
@@ -3161,6 +3214,7 @@ impl Default for Settings {
             filter_arrow_navigation: false,
             type_to_search: false,
             ctrl_double_new_tab: false,
+            ctrl_double_other_pane: false,
             double_click_up: true,
             middle_click_up: false,
             parent_row: false,
@@ -3211,6 +3265,7 @@ impl Default for Settings {
             sidebar_recycle_place: SidebarRecyclePlace::Bottom,
             recycle_pin_position: None,
             addons_auto_update: false,
+            addons_in_start: true,
             sidebar_drive_space: false,
             sidebar_drive_bars: true,
             sidebar_drive_free: false,
@@ -3276,11 +3331,14 @@ impl Default for Settings {
             dock_reserve: true,
             dock_maximized_backdrop: DockMaximizedBackdrop::Off,
             dock_backdrop_always: false,
+            dock_unified: false,
             dock_backdrop_hide_maximized: false,
             dock_bar_app_theme: false,
             dock_position: DockPosition::Bottom,
             dock_weather_city: String::new(),
             dock_weather_location: false,
+            dock_weather_fahrenheit: false,
+            dock_weather_colors: false,
             dock_own_start: true,
             dock_start_icon: String::new(),
             dock_own_control_centre: true,
@@ -3297,6 +3355,7 @@ impl Default for Settings {
             dock_status_hidden: Vec::new(),
             dock_language_hint: false,
             dock_side_tall: false,
+            dock_merge_left: false,
             dock_side_same: true,
             dock_side_size: 100,
             dock_other_same: true,
@@ -3328,6 +3387,7 @@ impl Default for Settings {
             dock_labels: false,
             dock_text_color: String::new(),
             dock_pins_left: false,
+            dock_left_width: 0.0,
             dock_apps_left: false,
             dock_left_centre: false,
             dock_left_centre_space: rf_win::dock::layout::LEFT_CENTRE_SPACE as u8,
@@ -3351,7 +3411,9 @@ impl Default for Settings {
             dock_lock_icons: false,
             dock_corner_radius: 24,
             dock_edge_gap: 4,
+            dock_icon_gap: 10,
             dock_preview_size: 100,
+            dock_preview_close_ms: 300,
             dock_preview_near: false,
             dock_ignored_apps: String::new(),
             dock_fullscreen_ignored_apps: String::new(),
@@ -3394,6 +3456,7 @@ impl Default for Settings {
             dock_apps_where: DockAppsWhere::All,
             dock_pins_main_only: false,
             dock_places_main_only: false,
+            dock_open_on_clicked_monitor: false,
             dock_all_desktops: false,
             // (the parts' own values: true, so the one switch `dock_enabled` brings them all; see `dock/parts.rs`)
             shell_desktop_cover: true,
@@ -3479,11 +3542,11 @@ pub static WINDOWS_PLACEHOLDER_ICONS: AtomicU8 = AtomicU8::new(0);
 pub static SOLID_CLEARTYPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static EXPLORER_METRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static COMPACT_MENUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub static DOCK_ON_RIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static DOCK_ON_SIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The Dock stands on the screen's right edge: its islands are top, middle and bottom (the texts that name them follow).
-pub fn dock_on_right() -> bool {
-    DOCK_ON_RIGHT.load(Ordering::Relaxed)
+/// The Dock stands on a side edge of the screen: its islands are top, middle and bottom (the texts that name them follow).
+pub fn dock_on_side() -> bool {
+    DOCK_ON_SIDE.load(Ordering::Relaxed)
 }
 pub static COMMAND_BAR_HEIGHT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static TEXT_PERCENT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(100);

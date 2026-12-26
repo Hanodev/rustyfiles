@@ -447,7 +447,7 @@ back if something goes wrong, and uninstalling puts everything back.
   for rounded corners.
 - **Dock style** (Settings › Dock): separate islands or one bar, and the apps can sit right beside
   Start and search.
-- **HyperIsland** (Settings › Dock › HyperIsland, off by default): the middle island grows upwards to
+- **HyperIsland** (Settings › Dock › HyperIsland, off by default): a capsule rises above the middle island to
   show what just changed: the volume, the brightness, the song that started (with a seek bar), a
   headset, the charger, the keyboard language, a USB drive that is safe to remove, and long copies,
   moves and downloads with their progress.

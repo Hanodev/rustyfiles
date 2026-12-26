@@ -99,9 +99,14 @@ pub struct Preview {
     player: Option<PlayerUi>,
     /// The file whose playback was last stopped part way, where (seconds) and its length: Play on it goes on from there (`left_at`).
     resume: Option<(PathBuf, f64, f64)>,
-    /// The last picture shown: it stays briefly while the next file of the same kind loads, so arrowing through photos or videos
-    /// doesn't flash a type icon.
-    last_thumb: Option<std::sync::Arc<RenderImage>>,
+    #[cfg(windows)]
+    settle_jpeg: Option<Task<()>>,
+    #[cfg(windows)]
+    draft: Option<std::sync::Arc<RenderImage>>,
+    #[cfg(windows)]
+    draft_task: Option<(u32, Task<()>)>,
+    /// Keep a picture briefly between files of one kind, until the target is refreshed.
+    last_thumb: Option<(std::sync::Arc<RenderImage>, u32)>,
     /// An item inside an archive and its extracted copy (thumbnails come from the copy).
     archive_copy: Option<(PathBuf, PathBuf)>,
     _archive_task: Option<Task<()>>,
@@ -370,13 +375,22 @@ fn pane_ask_px(e: &Entry, want: u32) -> u32 {
     if icons::has_own_icon(e) { want.min(256) } else { want }
 }
 
-/// Whether the picture of the file shown may stand in, for a moment, for the next file's: between two files of one kind only
-/// (photo to photo, video to video), as it always did there. Across kinds a video's picture stood over a document (issue 3667).
+/// Avoid flashing a type icon between photos or videos (issue 3667). A new export
+/// at the same path must not keep the picture it replaced (#4192).
 fn hold_between_same_kind(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathBuf, Entry)>) -> bool {
     match (shown, next) {
-        (Some((_, a)), Some((_, b))) => icons::category(a) == icons::category(b),
+        (Some((old, a)), Some((new, b))) => {
+            let kind = icons::category(a);
+            kind == icons::category(b) && (kind != Category::Image || old != new
+                || (a.size == b.size && a.modified_ms == b.modified_ms && a.created_ms == b.created_ms))
+        }
         _ => false,
     }
+}
+
+/// F5 also invalidates a held photo when an editor preserved its size and timestamp (#4192).
+fn hold_generation(dir: &Path, e: &Entry) -> u32 {
+    if icons::category(e) == Category::Image { crate::image_cache::picture_generation(dir, &e.name) } else { 0 }
 }
 
 /// What [`Preview::set_target`] does with the item the workspace now points at.
@@ -384,7 +398,7 @@ fn hold_between_same_kind(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathB
 enum TargetDecision {
     /// Nothing changed in a way the pane shows: keep the stored entry and its picture.
     Same,
-    /// The same path, size and time, but the entry's name or localized label changed (a rename's
+    /// The same path, size and timestamps, but the entry's name or localized label changed (a rename's
     /// listing just landed, issue 3526): keep the picture and text open and refresh the stored
     /// entry only, so the name line follows. A reload here would flash the pane for no reason.
     Renamed,
@@ -395,7 +409,8 @@ enum TargetDecision {
 /// Whether the pane keeps, refreshes or reloads for `next` beside the entry it already shows.
 fn target_decision(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathBuf, Entry)>) -> TargetDecision {
     match (shown, next) {
-        (Some((a, ea)), Some((b, eb))) if a == b && ea.modified_ms == eb.modified_ms && ea.size == eb.size => {
+        (Some((a, ea)), Some((b, eb))) if a == b && ea.modified_ms == eb.modified_ms && ea.size == eb.size
+            && (ea.created_ms == eb.created_ms || icons::category(eb) != Category::Image) => {
             if ea.shown() == eb.shown() { TargetDecision::Same } else { TargetDecision::Renamed }
         }
         (None, None) => TargetDecision::Same,
@@ -440,6 +455,12 @@ impl Preview {
             _extra_task: None,
             player: None,
             resume: None,
+            #[cfg(windows)]
+            settle_jpeg: None,
+            #[cfg(windows)]
+            draft: None,
+            #[cfg(windows)]
+            draft_task: None,
             last_thumb: None,
             archive_copy: None,
             _archive_task: None,
@@ -474,6 +495,15 @@ impl Preview {
         cx.notify();
     }
 
+    /// Lets the temporary picture go. Dropping the `Arc` alone would leave it in the window's sprite atlas, one for every photo
+    /// passed on the way (see `ImageCache::release_evicted`, which waits for the end of the update for the same reason).
+    #[cfg(windows)]
+    fn free_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some(im) = self.draft.take() {
+            cx.defer(move |cx| cx.drop_image(im, None));
+        }
+    }
+
     /// The thumbnail to draw for `e`, with a short hold between files of one kind.
     fn thumb_or_hold(&mut self, dir: &Path, e: &Entry, size: u32, cx: &mut Context<Self>) -> Option<std::sync::Arc<RenderImage>> {
         // an item inside an archive: its extracted copy, once there
@@ -485,6 +515,18 @@ impl Preview {
         let dir = copy_dir.as_deref().unwrap_or(dir);
         let wants = has_picture_to_ask(e);
         let want = pane_ask_px(e, size);
+        #[cfg(windows)]
+        let local_jpeg = wants && !e.is_cloud_placeholder() && !e.is_dir()
+            && (4 << 20..=32 << 20).contains(&e.size)
+            && (e.ext.eq_ignore_ascii_case("jpg") || e.ext.eq_ignore_ascii_case("jpeg"))
+            && !rf_win::ftp::is_remote(dir) && !rf_win::sftp::is_sftp(dir)
+            && !crate::nav_touch::may_hold_archive(dir) && copy_dir.is_none();
+        // On key repeat let the draft run, but keep the urgent workers free
+        // for the photo the user stops on. Never postpone a cached revisit.
+        #[cfg(windows)]
+        let defer = local_jpeg && self.settle_jpeg.is_some() && !self.images.read(cx).pane_photo_cached(dir, e, want);
+        #[cfg(windows)]
+        let wants = wants && !defer;
         if wants {
             self.trace.asked(want, true, self.last_thumb.is_some());
         }
@@ -492,11 +534,50 @@ impl Preview {
         let thumb = if wants { self.images.update(cx, |c, cx| c.pane_picture(dir, e, want, cx)) } else { None };
         match thumb {
             Some(im) => {
+                #[cfg(windows)]
+                {
+                    self.draft_task = None;
+                    self.free_draft(cx);
+                }
                 self.trace.shown();
-                self.last_thumb = Some(im.clone());
+                self.last_thumb = Some((im.clone(), hold_generation(dir, e)));
                 Some(im)
             }
-            None if wants && self.changed_at.elapsed() < HOLD => self.last_thumb.clone(),
+            #[cfg(windows)]
+            None if local_jpeg => {
+                let generation = hold_generation(dir, e);
+                if self.draft_task.as_ref().is_none_or(|(g, _)| *g != generation) {
+                    self.free_draft(cx);
+                    let path = dir.join(&*e.name);
+                    let len = e.size;
+                    let work = cx.background_spawn(async move { rf_win::dc_thumb::pane_draft(&path, len) });
+                    self.draft_task = Some((generation, cx.spawn(async move |this, cx| {
+                        let Some(b) = work.await else { return };
+                        let Some(im) = crate::image_cache::to_render_image(&b) else { return };
+                        let _ = this.update(cx, |pv, cx| {
+                            if crate::preview_trace::on() {
+                                crate::preview_trace::mark(&format!("JPEG draft ready after {:.1} ms", pv.changed_at.elapsed().as_secs_f64() * 1000.));
+                            }
+                            pv.free_draft(cx);
+                            pv.draft = Some(im);
+                            cx.notify();
+                        });
+                        cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                        let _ = this.update(cx, |pv, cx| {
+                            pv.free_draft(cx);
+                            cx.notify();
+                        });
+                    })));
+                }
+                self.draft.clone().or_else(|| {
+                    let (picture, generation) = self.last_thumb.as_ref()?;
+                    (self.changed_at.elapsed() < HOLD && *generation == hold_generation(dir, e)).then(|| picture.clone())
+                })
+            }
+            None if wants && self.changed_at.elapsed() < HOLD => {
+                let (picture, generation) = self.last_thumb.as_ref()?;
+                (*generation == hold_generation(dir, e)).then(|| picture.clone())
+            }
             None => None,
         }
     }
@@ -1330,9 +1411,33 @@ impl Preview {
         // A video poster must not stand in for a document while its handler is being looked up.
         if !hold_between_same_kind(&self.target, &target) {
             self.last_thumb = None;
+        } else if let (Some((_, generation)), Some((path, entry))) = (&mut self.last_thumb, &target)
+            && self.target.as_ref().is_some_and(|(old, _)| old != path)
+            && let Some(dir) = path.parent()
+        {
+            // A named refresh belongs to one file. Compare future refreshes with the
+            // incoming file's generation, never with its neighbour's.
+            *generation = hold_generation(dir, entry);
         }
         if should_reset_scroll(&self.target, &target) {
             self.scroll.set_offset(point(px(0.), px(0.)));
+        }
+        #[cfg(windows)]
+        {
+            self.draft_task = None;
+            self.free_draft(cx);
+            // Dropping the timer on a new selection cancels the previous request.
+            let repeat = self.changed_at.elapsed() < std::time::Duration::from_millis(100)
+                && matches!((&self.target, &target), (Some((old, _)), Some((path, e)))
+                    if old != path && (4 << 20..=32 << 20).contains(&e.size)
+                        && (e.ext.eq_ignore_ascii_case("jpg") || e.ext.eq_ignore_ascii_case("jpeg")));
+            self.settle_jpeg = repeat.then(|| cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(62)).await;
+                let _ = this.update(cx, |pv, cx| {
+                    pv.settle_jpeg = None;
+                    cx.notify();
+                });
+            }));
         }
         self.target = target;
         self.changed_at = std::time::Instant::now();
@@ -1663,16 +1768,16 @@ fn read_text_head(path: &Path) -> Option<String> {
     let mut buf = vec![0u8; TEXT_LIMIT];
     let n = f.read(&mut buf).ok()?;
     buf.truncate(n);
-    if buf.iter().take(4096).filter(|&&b| b == 0).count() > 2 {
-        return None; // binary
-    }
-    // UTF-16 LE BOM
-    if buf.starts_with(&[0xFF, 0xFE]) {
+    // UTF-16 LE BOM: check before the null-byte binary sniff because ASCII characters in UTF-16 LE have zero high bytes.
+    let s = if buf.starts_with(&[0xFF, 0xFE]) {
         let u: Vec<u16> = buf[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        return Some(String::from_utf16_lossy(&u));
-    }
-    // UTF-8 (with or without BOM), else the locale's legacy ANSI page (Turkish: Windows-1254)
-    let s = rf_win::encoding::decode_text(buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&buf));
+        String::from_utf16_lossy(&u)
+    } else if buf.iter().take(4096).filter(|&&b| b == 0).count() > 2 {
+        return None; // binary
+    } else {
+        // UTF-8 (with or without BOM), else the locale's legacy ANSI page (Turkish: Windows-1254)
+        rf_win::encoding::decode_text(buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&buf))
+    };
     // keep it light: at most 400 lines
     Some(s.lines().take(400).collect::<Vec<_>>().join("\n"))
 }
@@ -2473,7 +2578,40 @@ mod tests {
         assert!(!super::hold_between_same_kind(&photo, &pdf));
         assert!(!super::hold_between_same_kind(&photo, &None));
         assert!(super::hold_between_same_kind(&photo, &file("two.png")));
+        assert!(super::hold_between_same_kind(&photo, &file("two.jpg")));
+        assert!(super::hold_between_same_kind(&photo, &file("other/one.jpg")));
+        assert!(super::hold_between_same_kind(&photo, &photo));
+        let changed = |size, time| Some((PathBuf::from("one.jpg"), Entry::new("one.jpg", EntryKind::File, size, time, 0, 0)));
+        assert!(!super::hold_between_same_kind(&photo, &changed(65, 0)));
+        assert!(!super::hold_between_same_kind(&photo, &changed(64, 1)));
+        // Re-exporting can preserve the size and modification time (#4192).
+        let mut replaced = photo.clone();
+        replaced.as_mut().unwrap().1.created_ms = 1;
+        assert!(!super::hold_between_same_kind(&photo, &replaced));
+        assert_eq!(super::target_decision(&photo, &replaced), super::TargetDecision::New);
         assert!(super::hold_between_same_kind(&video, &file("other.mkv")));
+    }
+
+    #[test]
+    fn refreshing_a_photo_expires_its_hold() {
+        let dir = std::path::PathBuf::from("preview-hold-refresh");
+        let file = |name: &str| Some((dir.join(name), Entry::new(name, EntryKind::File, 64, 0, 0, 0)));
+        let photo = file("one.jpg");
+        let video = file("clip.mp4");
+        let generation = |item: &Option<(std::path::PathBuf, Entry)>| super::hold_generation(&dir, &item.as_ref().unwrap().1);
+        #[cfg(windows)]
+        {
+            let other = file("two.jpg");
+            let previous = generation(&other);
+            rf_win::thumbs::refresh_named_pictures(&dir, &["one.jpg".into()]);
+            assert_ne!(generation(&photo), previous);
+            assert_eq!(generation(&other), previous);
+            assert!(super::hold_between_same_kind(&photo, &other));
+        }
+        let before = generation(&photo);
+        rf_win::thumbs::refresh_pictures_of(&dir);
+        assert_ne!(before, generation(&photo));
+        assert_eq!(generation(&video), 0);
     }
 
     #[test]
@@ -2624,6 +2762,27 @@ mod tests {
         assert!(super::should_reset_scroll(&None, &b));
         assert!(!super::should_reset_scroll(&a, &a_grown));
         assert!(!super::should_reset_scroll(&None, &None));
+    }
+
+    #[test]
+    fn read_text_head_decodes_utf16_le_and_caps_lines() {
+        let dir = std::env::temp_dir().join(format!("rf-preview-utf16-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text: String = (0..500).map(|i| format!("line {i}\n")).collect();
+        let mut bytes = vec![0xFFu8, 0xFE];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let path = dir.join("sample.txt");
+        std::fs::write(&path, &bytes).unwrap();
+        let out = super::read_text_head(&path).expect("UTF-16 LE text should not be treated as binary");
+        assert_eq!(out.lines().count(), 400);
+        assert!(out.starts_with("line 0\n"));
+
+        let bin = dir.join("sample.bin");
+        std::fs::write(&bin, [0u8, 1, 0, 2, 0, 3, 4]).unwrap();
+        assert_eq!(super::read_text_head(&bin), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

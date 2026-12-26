@@ -93,6 +93,8 @@ pub(crate) fn experimental_pill(p: &Palette) -> Div {
 struct Ui {
     /// Where Settings stands: a category and a sub-page in it (`settings_nav`).
     at: Place,
+    /// The pages walked through in this visit to Settings, each with where it was scrolled to: Back returns through them.
+    trail: Vec<(Place, Pixels)>,
     /// The search box's text at the last paint (Back needs to know whether the results are on screen).
     query_now: String,
     /// The query a search result was picked for: its page is shown with the query kept in the box (D1268); Back, or a change of
@@ -126,6 +128,9 @@ struct Ui {
     filter: Option<crate::settings_changed::Filter>,
     /// The Changed view for one page alone (that page's "Changed N" chip).
     filter_page: Option<Sub>,
+    /// Categories currently unfolded in the left navigation tree (issue 6084): each unfolds and folds independently so opening
+    /// one never collapses the ones above it and shifts the clicked row under the pointer.
+    open_cats: HashSet<Cat>,
 }
 impl Global for Ui {}
 
@@ -140,8 +145,8 @@ struct Searched {
 }
 
 /// The pane's width under which the list of pages is a strip of icons, and the widths of the list in its two forms.
-const NAV_STRIP_BELOW: f32 = 640.0;
-const NAV_W: f32 = 232.0;
+const NAV_STRIP_BELOW: f32 = 656.0;
+const NAV_W: f32 = 248.0;
 const NAV_STRIP_W: f32 = 60.0;
 
 /// Where the search box is drawn: (at the top of the list of pages, in the page). It stands at the top of the list on every page,
@@ -151,7 +156,7 @@ fn search_box_places(strip: bool, sub: Option<Sub>) -> (bool, bool) {
     (!strip, strip && sub == Some(Sub::Overview))
 }
 
-/// Whether the list of pages is drawn as a strip of icons: the pane is narrow, and the full list (232 px) would leave the settings
+/// Whether the list of pages is drawn as a strip of icons: the pane is narrow, and the full list (248 px) would leave the settings
 /// themselves a column too thin to read (the user's pictures: the app's sidebar and this list took 464 px of a 736 px window, and the
 /// settings had 200). A pane that has not been measured yet gets the full list.
 pub(crate) fn nav_is_strip(pane_w: f32) -> bool {
@@ -164,7 +169,7 @@ fn ui(cx: &mut App) -> &mut Ui {
         let last = cx.try_global::<Settings>().map(|s| s.settings_page.clone()).unwrap_or_default();
         let at = nav::place_from_arg(&last).place.filter(|p| p.sub.is_some_and(nav::on_this_system)).unwrap_or(Place::sub(Sub::Overview));
         let focus_search = at.sub == Some(Sub::Overview);
-        cx.set_global(Ui { at, query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, searched: None, link: None, focus_search, filter: None, filter_page: None });
+        cx.set_global(Ui { at, trail: Vec::new(), query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, searched: None, link: None, focus_search, filter: None, filter_page: None, open_cats: HashSet::from([at.cat]) });
     }
     cx.global_mut::<Ui>()
 }
@@ -907,6 +912,25 @@ pub(crate) fn set_filter(filter: Option<crate::settings_changed::Filter>, page: 
 }
 
 pub fn open_place(place: Place, cx: &mut App) {
+    let from = (ui(cx).at, PAGE_SCROLL.with(|s| s.borrow().as_ref().map_or(px(0.), |s| s.offset().y)));
+    show_place(place, cx);
+    let u = ui(cx);
+    if u.at != from.0 {
+        remember(&mut u.trail, from);
+    }
+}
+
+/// Keeps a page left for another one, for Back; the oldest is let go of in a very long visit.
+fn remember(trail: &mut Vec<(Place, Pixels)>, page: (Place, Pixels)) {
+    const KEPT: usize = 64;
+    if trail.len() == KEPT {
+        trail.remove(0);
+    }
+    trail.push(page);
+}
+
+/// [`open_place`] without the step in Back's trail (Back itself).
+fn show_place(place: Place, cx: &mut App) {
     // (a page opened with no query in the box leaves a chip's list: with a query the chip stays, so Back finds the same results)
     if ui(cx).query_now.is_empty() {
         let u = ui(cx);
@@ -937,6 +961,8 @@ pub fn open_place(place: Place, cx: &mut App) {
         }
     }
     ui(cx).at = place;
+    // Unfold the destination category without collapsing any other open category (issue 6084).
+    ui(cx).open_cats.insert(place.cat);
     // The shortcut list is whole again whenever a page is opened: a command picked from the search has its row there, whatever its
     // filter box held (issue 5004).
     ui(cx).shortcut_box = None;
@@ -946,6 +972,8 @@ pub fn open_place(place: Place, cx: &mut App) {
 /// also made anew for this window: the one it was made in may be closed.
 pub(crate) fn entered(cx: &mut App) {
     ui(cx).shortcut_box = None;
+    // (Back in Settings goes through the pages of this visit, then out of it)
+    ui(cx).trail.clear();
 }
 
 /// The address `--settings=` takes for a sub-page: its page's in the new layout (design 4.13), else its old pair.
@@ -976,18 +1004,18 @@ fn shows_page(query: &str, result_for: Option<&str>) -> bool {
 enum BackStep {
     /// From a page opened from the search back to its results.
     Results,
-    /// One level up (`nav::up`).
-    To(Place),
-    /// Out of Settings: the tab's own Back (the results themselves are on screen, or Settings is at its top).
+    /// To the page before this one (it went to the category's first page, from its top: reported in the 1.3.5 beta).
+    Before,
+    /// Out of Settings: the tab's own Back (the results themselves are on screen, or no page was before this one).
     Leave,
 }
 
-fn back_step(query: &str, result_for: Option<&str>, at: Place) -> BackStep {
+fn back_step(query: &str, result_for: Option<&str>, walked: bool) -> BackStep {
     if !query.is_empty() {
-        // a picked result's page, or the results (going up a level behind them would be a Back nobody sees: review)
+        // a picked result's page, or the results (another page behind them would be a Back nobody sees: review)
         return if result_for == Some(query) { BackStep::Results } else { BackStep::Leave };
     }
-    nav::up(at).map_or(BackStep::Leave, BackStep::To)
+    if walked { BackStep::Before } else { BackStep::Leave }
 }
 
 /// The picked result's query, while it still stands: a box cleared since ends it (else typing the same word again showed the old
@@ -1014,21 +1042,29 @@ fn shows_results_again(ev: &rf_ui::input::InputEvent) -> bool {
     matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Focus)
 }
 
+/// Whether [`go_up`] has somewhere to go (for the Back button's look).
+pub(crate) fn can_go_back(cx: &App) -> bool {
+    cx.try_global::<Ui>().is_some_and(|u| back_step(&u.query_now, u.result_for.as_deref(), !u.trail.is_empty()) != BackStep::Leave)
+}
+
 /// Back in Settings (the tab's Back, Alt+Left, the mouse's back button): from a page opened from the search back to its results;
-/// else one level up (`nav::up`: a later page of a category to its first page). False when the tab's own Back is to go on.
+/// else to the page before this one, where it was scrolled to. False when the tab's own Back is to go on.
 pub fn go_up(cx: &mut App) -> bool {
-    let step = { let u = ui(cx); back_step(&u.query_now, u.result_for.as_deref(), u.at) };
-    if step == BackStep::Results {
-        show_results(cx);
-        return true;
-    }
+    let step = { let u = ui(cx); back_step(&u.query_now, u.result_for.as_deref(), !u.trail.is_empty()) };
     match step {
-        BackStep::To(place) => {
-            open_place(place, cx);
-            true
+        BackStep::Results => show_results(cx),
+        BackStep::Before => {
+            let Some((place, y)) = ui(cx).trail.pop() else { return false };
+            show_place(place, cx);
+            PAGE_SCROLL.with(|s| {
+                if let Some(scroll) = s.borrow().as_ref() {
+                    scroll.set_offset(point(px(0.), y));
+                }
+            });
         }
-        _ => false,
+        BackStep::Leave => return false,
     }
+    true
 }
 
 // ---------------------------------------------------------------- controls
@@ -1772,6 +1808,26 @@ fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&s
 
 // ---------------------------------------------------------------- page
 
+/// The title of a page, with "(experimental)" after it where the whole page is.
+fn shown_title(sub: Sub) -> String {
+    let name = crate::i18n::t(nav::info(sub).shown_name());
+    if experimental_sub(sub) { format!("{name} ({})", t!("deneysel")) } else { name.to_string() }
+}
+
+/// The one line under a page's title that says what is on it.
+fn page_blurb(p: &Palette, text: &'static str) -> AnyElement {
+    div()
+        .min_w_0()
+        .pb(space::SM)
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .text_sm()
+        .text_color(p.text_secondary)
+        .child(crate::i18n::t(text))
+        .into_any_element()
+}
+
 /// `lens_owner`: this page owns the window's settings lens (see `FolderView::lens_owner`); only then is the selected entry glass.
 pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, scroll: &ScrollHandle) -> AnyElement {
     use rf_ui::input::InputState;
@@ -1850,7 +1906,9 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
         };
         (all, found)
     });
-    let counts: Option<HashMap<nav::Cat, usize>> = results.as_ref().map(|(_, found)| {
+    // (one page's own Changed list says nothing about the other categories: none is counted or dimmed for it, issue 6083)
+    let page_changed = filter_page.filter(|_| !page_shown && !searchable && filter == Some(crate::settings_changed::Filter::Changed));
+    let counts: Option<HashMap<nav::Cat, usize>> = results.as_ref().filter(|_| page_changed.is_none()).map(|(_, found)| {
         let mut m = HashMap::new();
         for (f, _) in found {
             *m.entry(nav::cat_of(f.sub)).or_insert(0) += 1;
@@ -1860,6 +1918,8 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     // In a narrow pane the list of pages is a strip of icons (each with its name as a tip), so that the settings keep a readable
     // width; the title and the search box are the full list's.
     let strip = nav_is_strip(ui(cx).pane_w);
+    let pane_w = ui(cx).pane_w;
+    crate::settings_cards::set_page_width(if pane_w <= 0. { 0. } else { (pane_w - if strip { NAV_STRIP_W } else { NAV_W }).min(980.) });
     // (scrolls: the 13 entries need more than the 420 px the window may be as low as)
     let mut nav = v_flex().id("settings-nav").w(px(if strip { NAV_STRIP_W } else { NAV_W })).flex_shrink_0().h_full().overflow_y_scroll().px_3();
     // (no gap between the rows, or the pointer moving from one to the next is over neither: each row's hit area takes half of the
@@ -1902,12 +1962,13 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
         Page(&'static nav::SubInfo),
     }
     // (a category with no sub-page ready yet is not listed: the pages are moved into their places one by one)
+    let open_cats = ui(cx).open_cats.clone();
     let cats: Vec<_> = nav::CATS.iter().copied().filter(|c| !nav::subs(c.0).is_empty()).collect();
     let mut rows: Vec<NavRow> = Vec::new();
     for (i, (cat, icon, label)) in cats.into_iter().enumerate() {
         rows.push(NavRow::Cat(i, cat, icon, label));
         let pages = nav::subs(cat);
-        if cat == at.cat && !strip && pages.len() > 1 {
+        if open_cats.contains(&cat) && !strip && pages.len() > 1 {
             rows.extend(pages.into_iter().map(NavRow::Page));
         }
     }
@@ -1916,8 +1977,10 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
         let (row, place, tip) = match entry {
             NavRow::Cat(i, cat, icon, label) => {
                 let open = cat == at.cat;
-                // (selected itself only when no page of it is listed under it to carry the selection)
-                let selected = open && (strip || nav::subs(cat).len() < 2);
+                let has_pages = nav::subs(cat).len() > 1;
+                let unfolded = open_cats.contains(&cat);
+                // (selected itself when no page of it is visible under it to carry the selection)
+                let selected = open && (strip || !has_pages || !unfolded);
                 // (while results are shown: how many are in this category, and a category with none dimmed, still a click away)
                 let hits = counts.as_ref().map(|c| c.get(&cat).copied().unwrap_or(0));
                 let dim = hits == Some(0);
@@ -1931,12 +1994,41 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                         // (the pill never shrinks; a long page name gives way, with "…": the Russian pill was cut, a Discord report)
                         d.child(
                             h_flex()
+                                .flex_1()
                                 .min_w_0()
                                 .gap_2()
                                 .items_center()
                                 .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().when(dim, |d| d.text_color(p.text_tertiary)).child(crate::i18n::t(label)))
                                 .when_some(hits.filter(|n| *n > 0), |d, n| d.child(count_pill(p, n))),
                         )
+                        .when(has_pages, |d| {
+                            let chevron_hover = p.pressed;
+                            d.child(
+                                div()
+                                    .id(("set-nav-fold", i))
+                                    .flex_shrink_0()
+                                    // (nearer to the name and to the edge than the row's own spacing: "rustyfiles and Windows" was cut)
+                                    .ml(px(-8.))
+                                    .mr(px(-6.))
+                                    .size(px(22.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(theme::RADIUS_SM)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(chevron_hover))
+                                    .child(Icon::new(if unfolded { L::ChevronDown } else { L::ChevronRight }).size(icon::XS).text_color(p.text_tertiary))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        let cats = &mut ui(cx).open_cats;
+                                        if !cats.remove(&cat) {
+                                            cats.insert(cat);
+                                        }
+                                        window.refresh();
+                                    }),
+                            )
+                        })
                     });
                 (row, Place::cat(cat), strip.then_some(label))
             }
@@ -1988,6 +2080,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     let cat_name = nav::CATS.iter().find(|c| c.0 == at.cat).map(|c| crate::i18n::t(c.2)).unwrap_or_default();
     let mut path: Option<AnyElement> = None;
     let mut blurb: Option<AnyElement> = None;
+    let mut title_chip: Option<AnyElement> = None;
     let (title, body): (String, Vec<AnyElement>) = if page_shown {
         match at.sub {
             // (a category with no sub-page on this system: the list does not show it, so nothing asks for it but an old link)
@@ -1998,21 +2091,9 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 if nav::subs(at.cat).len() > 1 {
                     path = Some(path_row(p, at.cat, cat_name));
                 }
-                let name = crate::i18n::t(info.shown_name());
-                let title = if experimental_sub(sub) { format!("{name} ({})", t!("deneysel")) } else { name.to_string() };
+                let title = shown_title(sub);
                 // the one line of what is on the page, under its title (design 4.2): the card that showed it went with the card lists
-                blurb = Some(
-                    div()
-                        .min_w_0()
-                        .pb(space::SM)
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_sm()
-                        .text_color(p.text_secondary)
-                        .child(crate::i18n::t(info.blurb))
-                        .into_any_element(),
-                );
+                blurb = Some(page_blurb(p, info.blurb));
                 let mut body = Vec::new();
                 // the strip of icons lists no pages: the open category's are pills under the title instead (design 4.2)
                 if strip && nav::subs(at.cat).len() > 1 {
@@ -2022,9 +2103,9 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 if let Some(line) = crate::settings_spec::moved_line(sub) {
                     body.push(typography::CAPTION.apply(div()).pb(space::SM).text_color(p.text_secondary).child(line).into_any_element());
                 }
-                // (the page's own "Changed N", design 4.2, M29: the Changed view of this page)
+                // (the page's own "Changed N" sits at the right of its title so it never pushes rows down, issue 6083)
                 if sub != Sub::Overview {
-                    body.extend(crate::settings_changed::page_chip(p, &s, &crate::look::config::get(cx).clone(), sub));
+                    title_chip = crate::settings_changed::page_chip(p, &s, &crate::look::config::get(cx).clone(), sub, false);
                 }
                 if sub == Sub::Overview {
                     // (no setting of its own: nothing to relate or to reset, design 4.10)
@@ -2047,7 +2128,17 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     } else {
         let (all, found) = results.unwrap_or_default();
         let mut rows: Vec<AnyElement> = if box_in_page { vec![crate::text_menu::search(&search, p).w_full().into_any_element()] } else { Vec::new() };
-        if searchable || filter.is_some() {
+        if let Some(sub) = page_changed {
+            // The page filtered in place: its path, title and line stay, so its chip stays under the pointer that clicked it, and
+            // the Overview's filter bar does not take its place (issue 6083).
+            let cat = nav::cat_of(sub);
+            if nav::subs(cat).len() > 1 {
+                let name = nav::CATS.iter().find(|c| c.0 == cat).map(|c| crate::i18n::t(c.2)).unwrap_or_default();
+                path = Some(path_row(p, cat, name));
+            }
+            blurb = Some(page_blurb(p, nav::info(sub).blurb));
+            title_chip = crate::settings_changed::page_chip(p, &s, &crate::look::config::get(cx).clone(), sub, true);
+        } else if searchable || filter.is_some() {
             rows.push(crate::settings_changed::chips(p, filter, filter_page));
         }
         rows.extend(if !searchable && filter == Some(crate::settings_changed::Filter::Changed) {
@@ -2062,8 +2153,9 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
         } else {
             result_rows(p, found, &query)
         });
-        let title = match filter {
-            Some(f) if !searchable => f.heading_on(filter_page),
+        let title = match (page_changed, filter) {
+            (Some(sub), _) => shown_title(sub),
+            (None, Some(f)) if !searchable => f.heading_on(filter_page),
             _ => t!("Arama sonuçları").to_string(),
         };
         (title, rows)
@@ -2071,19 +2163,17 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     h_flex()
         .size_full()
         .relative()
-        // (the pane's own width, measured at paint: when it crosses the limit the pane is drawn again with the other form of the list)
+        // (the pane's own width, measured at paint: the form of the list and the choice cards go by it)
         .child(
             canvas(
                 move |bounds, _, cx| {
                     let w = f32::from(bounds.size.width);
                     let u = ui(cx);
                     if (u.pane_w - w).abs() > 0.5 {
-                        let was = nav_is_strip(u.pane_w);
                         u.pane_w = w;
-                        if nav_is_strip(w) != was {
-                            // (after this paint: a window that is being drawn does not take a request to be drawn again)
-                            cx.defer(|cx| cx.refresh_windows());
-                        }
+                        // (the choice cards share the page's width too, so every change of it draws the pane once more. After this
+                        // paint: a window that is being drawn does not take a request to be drawn again)
+                        cx.defer(|cx| cx.refresh_windows());
                     }
                 },
                 |_, _, _, _| {},
@@ -2136,7 +2226,17 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                                     .size_full(),
                                 )
                                 .children(path)
-                                .child(typography::TITLE.apply(div()).when(crate::i18n::active().is_rtl(), |d| d.flex()).pb(space::SM).child(title))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .pb(space::SM)
+                                        .child(typography::TITLE.apply(div()).min_w_0().when(crate::i18n::active().is_rtl(), |d| d.flex()).child(title))
+                                        .children(title_chip),
+                                )
                                 .children(blurb)
                                 .children(body),
                         )
@@ -2699,7 +2799,7 @@ fn run_mode_card(p: &Palette, s: &Settings) -> AnyElement {
         Some(Mode::Instead) => t!("Klasörler ve Win+E rustyfiles'ta açılır; Windows'un görev çubuğu ve masaüstü kalır. rustyfiles Windows'la başlar ve arka planda bekler."),
         Some(Mode::WithDock) => t!("Klasörler ve Win+E rustyfiles'ta açılır; Windows'un görev çubuğu yerine rustyfiles'ın Dock'u, Başlat'ı ve masaüstü gelir. Explorer arkada çalışmaya devam eder."),
         Some(Mode::Shell) => t!("Oturum açınca Explorer hiç başlamaz; masaüstü, Dock, Başlat ve klasörler rustyfiles'tan gelir."),
-        None => t!("Anahtarlarınız (Başlangıç ve Dock ve kabuk sayfalarında) bu modlardan birine uymuyor. Bir mod seçmek onları birlikte değiştirir."),
+        None => t!("Şu anki anahtarlarınız bu modlardan birine uymuyor. Bir mod seçmek onları birlikte değiştirir."),
     };
     // one box per mode, side by side (wrapping on a narrow window); "Custom" is a box of its own, shown only while the switches make
     // no mode: it says where the window stands and is not something to pick
@@ -3330,7 +3430,7 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         None,
         move || {
             type Set = fn(&mut Settings, bool);
-            let rows: [(&str, bool, Set); 24] = [
+            let rows: &[(&str, bool, Set)] = &[
                 (t!("Yeni sekmede aç"), m.open_in_new_tab, |s, v| s.menu.open_in_new_tab = v),
                 (t!("Yeni sekmede arka planda aç"), m.open_in_background_tab, |s, v| s.menu.open_in_background_tab = v),
                 (t!("Yeni pencerede aç"), m.open_in_new_window, |s, v| s.menu.open_in_new_window = v),
@@ -3355,8 +3455,10 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 (t!("Sırala"), m.sort, |s, v| s.menu.sort = v),
                 (t!("Gruplandır"), m.group_by, |s, v| s.menu.group_by = v),
                 (t!("Disk kullanımını göster"), m.disk_usage, |s, v| s.menu.disk_usage = v),
+                #[cfg(windows)]
+                (t!("Adobe Bridge'de aç"), m.open_in_bridge, |s, v| s.menu.open_in_bridge = v),
             ];
-            rows.into_iter()
+            rows.iter().copied()
                 .enumerate()
                 .map(|(i, (label, on, set))| {
                     // (Create shortcut is one of the seldom-used commands, which come with Shift+F10 (Shift+right-click is Windows' classic menu, issue 833): said here, where its switch is, since
@@ -4007,6 +4109,7 @@ fn glass_preset_card(p: &Palette, s: &Settings) -> AnyElement {
     use crate::glass_preset::Preset;
     use crate::settings_cards::{Card, cards, glass_preview, note_line, note_pick};
     let now = crate::glass_preset::of(s);
+    let pp = *p;
     // (cards with a window and the Dock in each look, design 4.7, M27; what each sets is the card's tip)
     let mut list: Vec<Card> = Preset::ALL
         .into_iter()
@@ -4019,7 +4122,7 @@ fn glass_preset_card(p: &Palette, s: &Settings) -> AnyElement {
             Card {
                 label: glass_preset_name(Some(preset)).into(),
                 tip: Some(line.into()),
-                preview: glass_preview(p, Some(preset)),
+                preview: Box::new(move |v| glass_preview(&pp, v, Some(preset))),
                 selected: now == Some(preset),
                 pick: Some(std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
                     let before = cx.global::<Settings>().clone();
@@ -4032,7 +4135,7 @@ fn glass_preset_card(p: &Palette, s: &Settings) -> AnyElement {
         .collect();
     // "Custom" only while the rows below make none of them: it says where the window stands and is not something to pick
     if now.is_none() {
-        list.push(Card { label: t!("Özel").into(), tip: Some(t!("Aşağıdaki ayarlar bunlardan birine uymuyor").into()), preview: glass_preview(p, None), selected: true, pick: None });
+        list.push(Card { label: t!("Özel").into(), tip: Some(t!("Aşağıdaki ayarlar bunlardan birine uymuyor").into()), preview: Box::new(move |v| glass_preview(&pp, v, None)), selected: true, pick: None });
     }
     let desc = t!("Camın nerede olacağını tek seçimle belirleyin; aşağıdaki ayarlar ince ayar için kalır.");
     shell(p)
@@ -4809,6 +4912,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         )),
         (ag(AppearanceGroup::Window), card(
             p,
+            L::Layers,
+            t!("Sekme değiştirirken de geçiş oynat"),
+            Some(t!("Kapalıyken klasör geçişleri yalnızca klasör değiştirirken oynar, açık sekmeler arasında geçerken oynamaz.")),
+            sw("folder-animations-on-tabs", p, s.folder_animations_on_tabs, |s, v| s.folder_animations_on_tabs = v),
+        )),
+        (ag(AppearanceGroup::Window), card(
+            p,
             L::Folder,
             t!("Windows Dosya Gezgini gibi görünsün"),
             None,
@@ -4991,8 +5101,9 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             L::MoveHorizontal,
             t!("Döşemeler satırı doldurur"),
             Some(t!("Izgara ve Kartlar'da döşemeler pencereyle genişler; sağda boş yer kalmaz")),
-            sw("grid-fill-width", p, s.grid_fill_width, |s, v| s.grid_fill_width = v),
+            sw("grid-fill-width", p, s.grid_fill_width, |s, v| { s.grid_fill_width = v; if v { s.grid_center = false; } }),
         )),
+        (ag(AppearanceGroup::Files), card(p, L::MoveHorizontal, t!("Döşemeleri ortala"), None, sw("grid-center", p, s.grid_center, |s, v| { s.grid_center = v; if v { s.grid_fill_width = false; } }))),
         (ag(AppearanceGroup::Window), card(
             p,
             L::Image,
@@ -5040,7 +5151,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             let tile = |id: usize, label: String, color: Option<u32>, selected: bool| {
                 v_flex()
                     .id(("tint", id))
-                    .w(px(96.))
+                    .min_w_0()
                     .gap_1()
                     .items_center()
                     .p_1()
@@ -5061,7 +5172,9 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     .child(div().text_xs().text_color(pp.text_secondary).child(label))
                     .on_click(move |_, _, cx| settings::update(cx, |s| s.tint = color))
             };
-            let mut grid = div().px_4().py_3().flex().flex_wrap().gap_2();
+            // (as many side by side as fit, over the whole row)
+            let cols = crate::settings_cards::columns(crate::settings_cards::room(), TINTS.len() + 1, 96.);
+            let mut grid = div().px_4().py_3().grid().grid_cols(cols as u16).gap_2();
             grid = grid.child(tile(0, t!("Varsayılan").to_string(), None, tint.is_none()));
             for (i, (name, c)) in TINTS.iter().enumerate() {
                 grid = grid.child(tile(i + 1, crate::i18n::t(name).to_string(), Some(*c), tint == Some(*c)));
@@ -6521,6 +6634,13 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Bir klasöre Ctrl ile çift tıklamak onu yeni sekmede açar; dosyalar normal şekilde açılır. Kapalıyken Ctrl+çift tıklama Explorer’daki gibi davranır.")),
         sw("ctrl-dbl-tab", p, s.ctrl_double_new_tab, |s, v| s.ctrl_double_new_tab = v),
     ));
+    v.push(card(
+        p,
+        L::Columns2,
+        t!("Çift bölmede Ctrl+çift tıklamayla klasörü diğer bölmede aç"),
+        Some(t!("Klasör diğer bölmede açılır, bu bölme olduğu yerde kalır. Tek bölmede yukarıdaki ayar geçerlidir.")),
+        sw("ctrl-dbl-pane", p, s.ctrl_double_other_pane, |s, v| s.ctrl_double_other_pane = v),
+    ));
     // (This PC opens Home, which lists the drives too; on by default since 1.3.1, the switch brings This PC back)
     v.push(card(
         p,
@@ -6580,7 +6700,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         p,
         L::ListChecks,
         t!("Ayrıntılar'da seçim kutusu yalnızca sütunların içinden başlasın"),
-        Some(t!("Son sütunun sağındaki ve son satırın altındaki boş yerden sürüklemek seçim kutusu çizmez.")),
+        Some(t!("Son sütunun sağındaki ve son satırın altındaki boş yerden sürüklemek seçim kutusu çizmez; bir satırın boş yerinden sürüklemek çizer.")),
         sw("box-in-columns", p, s.details_box_in_columns, |s, v| s.details_box_in_columns = v),
     ));
     v.push(card(
@@ -6656,6 +6776,14 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Seçili öğelerin adları birlikte düzenlenir: kutuda yazılan ya da silinen hepsinde olur, sağ tık sıra numarası ve tarih ekler. Kapalıyken toplu yeniden adlandırma penceresi açılır.")),
         sw("multi-rename", p, s.rename_several_in_place, |s, v| s.rename_several_in_place = v),
     ));
+    let select_all = card(
+        p,
+        L::TextCursorInput,
+        t!("F2 ile birkaç öğe yeniden adlandırılırken adın tamamı seçili gelir"),
+        Some(t!("Kutu açıldığında adın tamamı seçili olur: yazılan ad eskisinin yerine geçer ve hepsi aynı adı alınca Windows Gezgini gibi numaralanır. Kapalıyken imleç adın sonuna konur ve yazılan sona eklenir.")),
+        sw("multi-rename-select-all", p, s.rename_several_select_all, |s, v| s.rename_several_select_all = v),
+    );
+    v.push(needs_on(p, "multi-rename-select-all-on", s.rename_several_in_place, t!("F2 birden çok öğeyi yerinde yeniden adlandırır"), select_all, |_, cx| settings::update(cx, |s| s.rename_several_in_place = true)));
     // (issue 5754: "Project(1).jpg, Project1.jpg, Project_01.jpg")
     let number = {
         use crate::settings::SameNameNumber as N;
@@ -7030,7 +7158,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         p,
         L::AtSign,
         t!("Takma adlar"),
-        Some(t!("Adres çubuğuna @ad yazarak klasöre gidin. Eklemek için bir klasöre Shift basılıyken sağ tıklayıp \"Takma ad ver…\" seçin (ya da Ayarlar › Genel › Sağ tık menüsünde her zaman tüm komutlar).")),
+        Some(t!("Adres çubuğuna @ad yazarak klasöre gidin. Eklemek için bir klasöre Shift basılıyken sağ tıklayıp \"Takma ad ver…\" seçin (ya da Ayarlar › Sağ tık menüsü › Tüm komutları göster'i açın).")),
         Some(div().text_sm().text_color(p.text_secondary).child(count.to_string()).into_any_element()),
         move || {
             if aliases.is_empty() {
@@ -8179,7 +8307,7 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 p,
                 opens,
                 SpaceOpens::ALL.iter().map(|o| (*o, o.name().to_string())).collect(),
-                |p, o| crate::settings_cards::icon_preview(p, o.icon()),
+                |p, _, o| crate::settings_cards::icon_preview(p, o.icon()),
                 true,
                 vec!["space_quicklook", "space_seer"],
                 |s, v| v.write(s),
@@ -8939,11 +9067,11 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                         |s, v| s.dialog_placement = v,
                     ),
                 )),
-                // issue 5544: open directly in the active rustyfiles folder unless the calling app explicitly passed a directory
+                // issue 5544: open directly in the active rustyfiles folder (below per-app pins)
                 Kid::of(sub(
                     &pp,
                     t!("Aç / Kaydet penceresi açık rustyfiles klasöründe başlasın"),
-                    Some(t!("Açıkken, çağıran program kendi klasörünü belirtmediyse pencere son etkin rustyfiles sekmesinin klasöründe açılır. Kaydet pencerelerindeki dosya adı korunur.")),
+                    Some(t!("Açıkken pencere, son etkin rustyfiles sekmesinin klasöründe açılır; program için sabitlenmiş bir klasör varsa o öne geçer. Kaydet pencerelerindeki dosya adı korunur.")),
                     switch("dialog-auto-jump", &pp, auto_jump, move |_, cx| settings::update(cx, |s| s.dialog_auto_jump = !auto_jump)),
                 )),
             ];
@@ -10153,13 +10281,14 @@ fn folder_list(
     }
     shell(p)
         .child(
+            // (laid out as every other card: it had no picture, and its words stood in by the room of one)
             h_flex()
-                .min_h(px(48.))
-                .pl(px(56.))
-                .pr_4()
-                .py_2()
-                .gap_4()
+                .min_h(px(64.))
+                .px(space::LG)
+                .py(space::MD)
+                .gap(space::LG)
                 .items_center()
+                .child(Icon::new(L::FolderX).size(icon::LG).text_color(p.text))
                 .child(
                     v_flex()
                         .flex_1()
@@ -10891,20 +11020,31 @@ mod placement_tests {
     }
 
     /// Back in Settings (review findings): from a picked result to the results; with the results themselves on screen, out of
-    /// Settings (the tab's own Back), not up a level nobody sees; else up a level.
+    /// Settings (the tab's own Back), not to a page nobody sees; else to the page before, and out of Settings with none before.
     #[test]
-    fn back_goes_to_the_results_then_out_of_them_and_otherwise_up() {
+    fn back_goes_to_the_results_then_out_of_them_and_otherwise_to_the_page_before() {
         use super::{BackStep, back_step};
-        use crate::settings_nav::{Cat, Place, Sub};
-        let sub = Place::sub(Sub::FilesCopy);
-        assert_eq!(back_step("kopya", Some("kopya"), sub), BackStep::Results);
-        assert_eq!(back_step("kopya", None, sub), BackStep::Leave, "the results are on screen");
-        // a later page of a category goes up to its first page; the first page is the top, the tab's own Back goes on
-        assert_eq!(back_step("", None, sub), BackStep::To(Place::cat(Cat::Files)));
-        assert_eq!(back_step("", None, Place::cat(Cat::Files)), BackStep::Leave);
+        assert_eq!(back_step("kopya", Some("kopya"), true), BackStep::Results);
+        assert_eq!(back_step("kopya", None, true), BackStep::Leave, "the results are on screen");
+        assert_eq!(back_step("", None, true), BackStep::Before);
+        assert_eq!(back_step("", None, false), BackStep::Leave);
         // a box cleared since a result was picked: that pick is over
         assert_eq!(super::result_for_now("", Some("kopya")), None);
         assert_eq!(super::result_for_now("kopya", Some("kopya")).as_deref(), Some("kopya"));
+    }
+
+    /// Back takes the newest page of the trail, with its scroll; a very long visit keeps its newest pages.
+    #[test]
+    fn back_remembers_the_pages_in_order_and_where_they_were() {
+        use crate::settings_nav::{Place, Sub};
+        use gpui::px;
+        let mut trail = Vec::new();
+        for i in 0..100 {
+            super::remember(&mut trail, (Place::sub(if i % 2 == 0 { Sub::About } else { Sub::FilesCopy }), px(-(i as f32))));
+        }
+        assert_eq!(trail.len(), 64);
+        assert_eq!(trail.pop(), Some((Place::sub(Sub::FilesCopy), px(-99.))));
+        assert_eq!(trail.first(), Some(&(Place::sub(Sub::About), px(-36.))));
     }
 
     /// Issue 3166: Enter in the search box, or a click into it, brings the results back after a result was picked; typing and leaving

@@ -192,6 +192,12 @@ const RESERVED: [&str; 30] = [
     "LPT²", "LPT³",
 ];
 
+/// Whether Windows keeps this name for a device (CON, NUL, COM1, `COM¹`...), whatever comes after its first dot.
+pub fn is_device_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or("").trim_end().to_uppercase();
+    RESERVED.contains(&base.as_str())
+}
+
 /// Validates a single file name against Windows rules.
 /// File Explorer's rule for several items renamed to one name (discussion 1214): when every new name is the same, they become
 /// "name (1)", "name (2)", ... in order, the number before the extension ("photo (2).jpg"). `None` when the names differ (a pattern
@@ -227,8 +233,7 @@ pub fn validate(name: &str) -> Result<(), RenameError> {
     if name.ends_with('.') || name.ends_with(' ') {
         return Err(RenameError::TrailingDotSpace);
     }
-    let base = name.split('.').next().unwrap_or("").trim_end().to_uppercase();
-    if RESERVED.contains(&base.as_str()) {
+    if is_device_name(name) {
         return Err(RenameError::Reserved);
     }
     // Windows counts a name in UTF-16 units, not characters: 128 emoji are 256 units and cannot be made.
@@ -397,14 +402,21 @@ pub fn plan(pairs: &[(String, String)], tmp: impl Fn(usize) -> String) -> Vec<St
 /// A name typed or pasted with characters Windows does not allow, made into one it does, the way a person would have written it:
 /// a colon becomes " - " ("Episode 1: The Beginning" is "Episode 1 - The Beginning"), a slash, a backslash and a bar become "-" (so
 /// "1/2" stays readable as "1-2" instead of turning into "12"), a double quote becomes a single one, and `* ? < >` and control
-/// characters go. Runs of spaces are made one, and the spaces and dots Windows takes off a name's end go too, as do the spaces in
-/// front of the extension ("doc2   .docx" is "doc2.docx", as File Explorer makes it: a name pasted from a page or a mail often brings
-/// them). A name that is fine is given back as it is.
+/// characters go, with the second of two spaces that only meet because of it. Spaces typed one after another stay, as in File
+/// Explorer (issue 6318). The spaces and dots Windows takes off a name's end go too, as do the spaces in front of the extension
+/// ("doc2   .docx" is "doc2.docx", as File Explorer makes it: a name pasted from a page or a mail often brings them). A name that
+/// is fine is given back as it is.
 ///
 /// Issue 370: a single such character made the rename fail, and what had been typed was lost. Explorer only says the name is wrong.
 pub fn tidy_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 8);
+    // a character was just taken out or a colon spelled out: a space now would stand beside one it was not typed beside
+    let mut joined = false;
     for c in name.chars() {
+        if c == ' ' && joined && out.ends_with(' ') {
+            continue;
+        }
+        joined = matches!(c, ':' | '*' | '?' | '<' | '>') || (c as u32) < 0x20;
         match c {
             ':' => out.push_str(if out.ends_with(' ') { "- " } else { " - " }),
             '/' | '\\' | '|' => out.push('-'),
@@ -414,13 +426,7 @@ pub fn tidy_name(name: &str) -> String {
             c => out.push(c),
         }
     }
-    let mut single = String::with_capacity(out.len());
-    for c in out.chars() {
-        if !(c == ' ' && single.ends_with(' ')) {
-            single.push(c);
-        }
-    }
-    let name = single.trim_start().trim_end_matches([' ', '.']);
+    let name = out.trim_start().trim_end_matches([' ', '.']);
     // (only before the last dot, and not when nothing else is in front of it: " .gitignore" lost its space above already)
     match name.rfind('.') {
         Some(dot) if name[..dot].ends_with(' ') && !name[..dot].trim_end().is_empty() => format!("{}{}", name[..dot].trim_end(), &name[dot..]),
@@ -574,6 +580,9 @@ mod tests {
         assert_eq!(tidy_name("doc2   .docx"), "doc2.docx", "spaces before the extension go, as in File Explorer");
         assert_eq!(tidy_name("a .b.txt"), "a .b.txt", "only before the last dot");
         assert_eq!(tidy_name("photo 1 . jpg"), "photo 1. jpg");
+        assert_eq!(tidy_name("Beethoven  Symphony No. 5"), "Beethoven  Symphony No. 5", "typed spaces stay (issue 6318)");
+        assert_eq!(tidy_name("Beethoven  Symphony: No. 5"), "Beethoven  Symphony - No. 5", "also where something else is tidied");
+        assert_eq!(tidy_name("this * that"), "this that", "no double space where a character went");
         assert_eq!(tidy_name("???"), "", "nothing left: the caller says so");
     }
 
