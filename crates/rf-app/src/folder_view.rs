@@ -1008,8 +1008,10 @@ pub enum FolderEvent {
     /// The menu of a right click on Home's "Network locations" heading (as the sidebar's Network entry has).
     NetworkMenu,
     /// Linux: a computer of the Network view was opened: its `smb://` address is connected first.
+    /// With an event, the folder it is seen at is handed to that event (a new tab, a new window, the other pane); without one
+    /// it opens here. Nothing opens before it is connected, so a computer that cannot be reached leaves no empty tab.
     #[cfg(target_os = "linux")]
-    ConnectNetwork(String),
+    ConnectNetwork(String, Option<fn(Location) -> FolderEvent>),
     BulkRename(Vec<PathBuf>),
     AddToShelf(Vec<PathBuf>),
     /// Dual pane: copy/move the items into the other pane's folder.
@@ -8531,6 +8533,9 @@ impl FolderView {
         // Ctrl+double-click on a folder opens a new tab through the middle-click path (discussion 3256); on a file it is the
         // ordinary double-click open. Computed before any &mut call, so the borrow of the entry stays before them.
         let folderish = self.path_of(ei).is_some_and(|p| self.entries[ei as usize].is_dir() || is_lnk(&p));
+        // (a computer of the Linux Network view has no path before it is connected)
+        #[cfg(target_os = "linux")]
+        let folderish = folderish || self.shell_items.get(ei as usize).is_some_and(|c| network_place(std::slice::from_ref(c)).is_some());
         match ctrl_double_action(self.ctrl_double_on(cx), ev.modifiers.control, double, self.picking, folderish) {
             CtrlDouble::NewTab => {
                 self.open_beside(vi, self.ctrl_double_to_other_pane(cx), ev.modifiers.shift, ev.position, cx);
@@ -10546,15 +10551,21 @@ impl FolderView {
             self.middle_item_hit = true;
             return;
         };
+        let front = cx.global::<crate::settings::Settings>().focus_new_tab != shift;
+        let tab: fn(Location) -> FolderEvent = match (other_pane, front) {
+            (true, _) => FolderEvent::OpenInOtherPane,
+            (false, true) => FolderEvent::OpenInFrontTab,
+            (false, false) => FolderEvent::OpenInBackgroundTab,
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(uri) = self.shell_items.get(ei as usize).and_then(|c| network_place(std::slice::from_ref(c))) {
+            cx.stop_propagation();
+            cx.emit(FolderEvent::ConnectNetwork(uri, Some(tab)));
+            return;
+        }
         let Some(p) = self.cloud_child(ei).or_else(|| self.path_of(ei)) else {
             self.middle_item_hit = true;
             return;
-        };
-        let front = cx.global::<crate::settings::Settings>().focus_new_tab != shift;
-        let tab = move |loc: Location| match (other_pane, front) {
-            (true, _) => FolderEvent::OpenInOtherPane(loc),
-            (false, true) => FolderEvent::OpenInFrontTab(loc),
-            (false, false) => FolderEvent::OpenInBackgroundTab(loc),
         };
         if self.entries[ei as usize].is_dir() {
             cx.stop_propagation();
@@ -10626,7 +10637,8 @@ impl FolderView {
         let Some(child) = self.shell_items.get(ei as usize).cloned() else { return true };
         #[cfg(target_os = "linux")]
         if rf_win::gvfs::is_uri(&child.parsing) {
-            cx.emit(FolderEvent::ConnectNetwork(child.parsing));
+            let new_tab = cx.global::<crate::settings::Settings>().open_folders_in_new_tab;
+            cx.emit(FolderEvent::ConnectNetwork(child.parsing, new_tab.then_some(FolderEvent::OpenInNewTab)));
             return true;
         }
         let loc = if child.is_folder {
@@ -16068,6 +16080,11 @@ impl Render for FolderView {
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenInNewWindow, _, cx| {
+                #[cfg(target_os = "linux")]
+                if let Some(uri) = network_place(&this.selection_shell()) {
+                    cx.emit(FolderEvent::ConnectNetwork(uri, Some(FolderEvent::OpenInNewWindow)));
+                    return;
+                }
                 // the selected folders (a handful at most), or this folder with none selected
                 let dirs: Vec<PathBuf> = this.selection_with_kind().into_iter().filter(|(_, d)| *d).map(|(p, _)| p).take(8).collect();
                 if dirs.is_empty() && this.selected.is_empty() {
@@ -16081,6 +16098,11 @@ impl Render for FolderView {
                 if this.renaming.is_some() {
                     // in the rename box Shift+Enter applies the name, as Enter does, and opens nothing
                     this.commit_rename(window, cx);
+                    return;
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(uri) = network_place(&this.selection_shell()) {
+                    cx.emit(FolderEvent::ConnectNetwork(uri, Some(FolderEvent::OpenInNewTab)));
                     return;
                 }
                 // Shift+Enter (issue 5113): the same folders the context menu's "Open in new tab" row takes, a browsable
@@ -17204,6 +17226,31 @@ enum CtrlDouble {
     OpenEntry,
     /// Not a Ctrl double click at all: the ordinary press handling applies.
     Ordinary,
+}
+
+/// The address of the one computer of the Linux Network view in `items`, to connect it before it opens somewhere. Several are
+/// not taken: each may ask for its password, and one prompt would replace the other.
+#[cfg(target_os = "linux")]
+pub(crate) fn network_place(items: &[rf_win::shellfolder::ShellChild]) -> Option<String> {
+    let [item] = items else { return None };
+    (item.is_folder && rf_win::gvfs::is_uri(&item.parsing)).then(|| item.parsing.clone())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod network_place_tests {
+    use super::network_place;
+    use rf_win::shellfolder::ShellChild;
+
+    #[test]
+    fn one_computer_of_the_network_view_is_connected_before_it_opens() {
+        let item = |parsing: &str, is_folder| ShellChild { name: "Attic".into(), parsing: parsing.into(), is_folder, fs_path: None, size: None, modified_ms: None, created_ms: None };
+        let attic = item("smb://attic.local", true);
+        assert_eq!(network_place(std::slice::from_ref(&attic)).as_deref(), Some("smb://attic.local"));
+        assert_eq!(network_place(&[item("smb://attic.local", false)]), None, "not a folder");
+        assert_eq!(network_place(&[item("::{x}\\phone", true)]), None, "no network address");
+        assert_eq!(network_place(&[attic.clone(), attic]), None, "one password prompt at a time");
+        assert_eq!(network_place(&[]), None);
+    }
 }
 
 /// Ctrl alone only picks items, as in Explorer, so the tab gesture is the second click of a pair (discussion 3256): a folder
