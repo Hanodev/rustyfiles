@@ -5408,17 +5408,21 @@ impl FolderView {
                     // a server's shares that want a login: the workspace asks for it, then they are listed again. Said here too, or
                     // the list left by Cancel reads as an empty folder
                     #[cfg(target_os = "linux")]
-                    let asked = match (&r, self.location().path().and_then(rf_win::network::server_root)) {
+                    let told = match (&r, self.location().path().and_then(rf_win::network::server_root)) {
                         (Err(e), Some(root)) if rf_win::gvfs::wants_share_login(e) => {
                             self.error = Some(t!("This server asks for a password. Refresh to sign in.").to_string());
                             cx.emit(FolderEvent::NetworkSharePassword(root, rf_win::gvfs::share_login_refused(e)));
                             true
                         }
+                        (Err(e), Some(_)) => {
+                            self.error = Some(crate::workspace::network_trouble(e, true));
+                            true
+                        }
                         _ => false,
                     };
                     #[cfg(not(target_os = "linux"))]
-                    let asked = false;
-                    if let Err(e) = r && !asked {
+                    let told = false;
+                    if let Err(e) = r && !told {
                         if self.location().cloud_address().is_some() {
                             self.error = Some(e);
                         } else if let Some(rest) = e.strip_prefix(crate::archive_view::PASSWORD_MARK) {

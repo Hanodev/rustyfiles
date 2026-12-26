@@ -242,6 +242,39 @@ const ASKS_LOGIN: &str = "the server asks for a user name and password";
 /// What [`mount_with_password`] says when the server refused the login.
 const WRONG_LOGIN: &str = "the user name or password was not accepted";
 
+/// What kept a network place from opening, as far as the person can do something about it.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Trouble {
+    /// No server has that name.
+    Name,
+    /// The server is off, out of reach, or shares nothing.
+    NoAnswer,
+    /// The server has no such share.
+    NoShare,
+    /// GVfs is not installed.
+    NoGvfs,
+    /// Another reason, told by the error alone.
+    Other,
+}
+
+/// The kind of a failed [`mount`]'s or [`shares`]'s error, from its text. Pure. (GVfs may say it in the desktop's language: then
+/// it is `Other`.)
+pub fn trouble(error: &str) -> Trouble {
+    const NO_ANSWER: [&str; 7] =
+        ["Connection refused", "No route to host", "Host is down", "Network is unreachable", "timed out", "did not answer in time", "Connection reset by peer"];
+    if error.ends_with("server name not resolved") {
+        Trouble::Name
+    } else if error.ends_with(NO_GIO) {
+        Trouble::NoGvfs
+    } else if NO_ANSWER.iter().any(|s| error.ends_with(s)) {
+        Trouble::NoAnswer
+    } else if error.ends_with("No such file or directory") {
+        Trouble::NoShare
+    } else {
+        Trouble::Other
+    }
+}
+
 /// Whether a failed [`mount`] or [`mount_with_password`] wants a password (asked again after a refused one).
 pub fn wants_login(e: &anyhow::Error) -> bool {
     let s = e.to_string();
@@ -532,6 +565,18 @@ mod tests {
         assert!(wants_share_login(WRONG_LOGIN));
         assert!(share_login_refused(WRONG_LOGIN));
         assert!(!share_login_refused("could not connect"));
+    }
+
+    #[test]
+    fn a_failure_is_told_by_its_cause() {
+        // gio's own texts, as why_not leaves them
+        let why = |guest: &str, resolves| format!("smb://nas/docs: {}", why_not(guest, resolves));
+        assert_eq!(trouble(&why("gio: smb://nas/docs/: Failed to mount Windows share: Connection refused", Some(true))), Trouble::NoAnswer);
+        assert_eq!(trouble(&why("the server did not answer in time", None)), Trouble::NoAnswer);
+        assert_eq!(trouble(&why("gio: smb://nas/docs/: Failed to mount Windows share: Connection refused", Some(false))), Trouble::Name);
+        assert_eq!(trouble(&why("gio: smb://nas/docs/: Failed to mount Windows share: No such file or directory", Some(true))), Trouble::NoShare);
+        assert_eq!(trouble(&why(NO_GIO, None)), Trouble::NoGvfs);
+        assert_eq!(trouble(&why("gio: smb://nas/: Location is already mounted", None)), Trouble::Other);
     }
 
     #[test]
