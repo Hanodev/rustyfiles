@@ -8934,7 +8934,8 @@ impl Workspace {
         let windows_nav_icon = cx
             .global::<crate::settings::Settings>()
             .windows_file_explorer_theme
-            .then(|| crate::icons::windows_theme_icon_glyph(icon))
+            // (`Icon` turns Back and Forward round itself, right to left; a font's glyph does not)
+            .then(|| crate::icons::windows_theme_icon_glyph(icon.along_reading(gpui::layout_rtl())))
             .flatten()
             .map(|glyph| crate::icons::windows_theme_glyph(glyph, icon::MD));
         #[cfg(not(target_os = "windows"))]
@@ -14461,7 +14462,7 @@ impl Render for Workspace {
                                 h_flex()
                                     .flex_none()
                                     .items_center()
-                                    .when(i > 0, |d| d.child(div().px_0p5().text_color(p.text_tertiary).child("›")))
+                                    .when(i > 0, |d| d.child(div().px_0p5().text_color(p.text_tertiary).child(if gpui::layout_rtl() { "‹" } else { "›" })))
                                     .child(
                                         div()
                                             .id(("pane-step", usize::from(is_right) * 4096 + i))
