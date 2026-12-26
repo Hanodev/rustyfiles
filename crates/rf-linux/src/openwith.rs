@@ -164,7 +164,7 @@ pub(crate) struct Dirs {
 }
 
 impl Dirs {
-    fn from_env() -> Dirs {
+    pub(crate) fn from_env() -> Dirs {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
         let list = |name: &str, default: &str| -> Vec<PathBuf> {
