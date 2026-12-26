@@ -4113,19 +4113,75 @@ impl Settings {
                 return Ok(s);
             }
         }
-        for (k, v) in table {
+        // Only a value that already failed is taken apart: a table that cannot be read as a whole is tried field by field against
+        // the defaults already in `base`, so one bad nested value does not take its valid neighbours down with it. Anything that
+        // is not a table (an array included) stays whole: it is kept as written or falls back as written, never padded or cut.
+        fn set_at(table: &mut toml::Table, path: &[String], value: toml::Value) {
+            let mut cur = table;
+            for key in &path[..path.len() - 1] {
+                let entry = cur.entry(key.clone()).or_insert_with(|| toml::Value::Table(toml::Table::new()));
+                if !matches!(entry, toml::Value::Table(_)) {
+                    *entry = toml::Value::Table(toml::Table::new());
+                }
+                cur = entry.as_table_mut().unwrap();
+            }
+            cur.insert(path[path.len() - 1].clone(), value);
+        }
+        fn get_at<'a>(table: &'a toml::Table, path: &[String]) -> Option<&'a toml::Value> {
+            let mut cur = table;
+            for key in &path[..path.len() - 1] {
+                cur = cur.get(key)?.as_table()?;
+            }
+            cur.get(&path[path.len() - 1])
+        }
+        fn remove_at(table: &mut toml::Table, path: &[String]) {
+            let mut cur = table;
+            for key in &path[..path.len() - 1] {
+                let Some(next) = cur.get_mut(key).and_then(toml::Value::as_table_mut) else { return };
+                cur = next;
+            }
+            cur.remove(&path[path.len() - 1]);
+        }
+        fn rescue(base: &mut toml::Table, path: Vec<String>, value: toml::Value) {
             let mut trial = base.clone();
-            trial.insert(k.clone(), v);
+            set_at(&mut trial, &path, value.clone());
             if Settings::deserialize(toml::Value::Table(trial.clone())).is_ok() {
-                base = trial;
-            } else {
-                log::warn!("settings: ignoring invalid value for '{k}'");
-                // A part's own value that cannot be read holds the part OFF, not on: the default of these is true, and a typo must not
-                // install a keyboard hook or hide the taskbar. The Dock page lists it among the parts the file holds off.
-                if crate::dock_parts::Part::from_field(&k).is_some() {
-                    base.insert(k, toml::Value::Boolean(false));
+                *base = trial;
+                return;
+            }
+            // A table is only taken apart where the defaults hold a table too (or hold nothing, because serializing the defaults
+            // omits the field): a table written where a plain value belongs is simply the invalid value it looks like. Free maps
+            // fall out of the same rule, entry by entry, with no key invented and no valid entry lost.
+            let existing = get_at(base, &path).cloned();
+            match value {
+                toml::Value::Table(user) if matches!(existing, None | Some(toml::Value::Table(_))) => {
+                    let was_missing = existing.is_none();
+                    if was_missing {
+                        set_at(base, &path, toml::Value::Table(toml::Table::new()));
+                    }
+                    for (k, v) in user {
+                        let mut sub = path.clone();
+                        sub.push(k);
+                        rescue(base, sub, v);
+                    }
+                    // Nothing in it could be read and the defaults had no such table: leave no empty table behind, or an
+                    // omitted-by-default value would come back as a present one.
+                    if was_missing && matches!(get_at(base, &path), Some(toml::Value::Table(t)) if t.is_empty()) {
+                        remove_at(base, &path);
+                    }
+                }
+                _ => {
+                    log::warn!("settings: ignoring invalid value for '{}'", path.join("."));
+                    // A part's own value that cannot be read holds the part OFF, not on: the default of these is true, and a typo must not
+                    // install a keyboard hook or hide the taskbar. The Dock page lists it among the parts the file holds off.
+                    if path.len() == 1 && crate::dock_parts::Part::from_field(&path[0]).is_some() {
+                        base.insert(path[0].clone(), toml::Value::Boolean(false));
+                    }
                 }
             }
+        }
+        for (k, v) in table {
+            rescue(&mut base, vec![k], v);
         }
         let mut s = Settings::deserialize(toml::Value::Table(base)).unwrap_or_default();
         s.parts_unnamed_in_old_file = unnamed;
@@ -4438,5 +4494,46 @@ mod theme_empty_folder_icon_tests {
         let s = Settings { theme_empty_folder_icon: true, ..Default::default() };
         let saved = toml::to_string_pretty(&s).unwrap();
         assert!(Settings::parse_lenient(&saved).unwrap().theme_empty_folder_icon);
+    }
+}
+
+#[cfg(test)]
+mod parse_lenient_nested_tests {
+    use super::Settings;
+
+    #[test]
+    fn an_invalid_nested_value_keeps_the_valid_fields_beside_it() {
+        // `widths` is [u16; 4], so two values cannot be read; the valid `modified = false`
+        // beside it is the user's choice and must not fall back with the whole table.
+        let s = Settings::parse_lenient("[columns]\nmodified = false\nwidths = [150, 150]\n").unwrap();
+        assert!(!s.columns.modified, "the valid field beside the invalid one is kept");
+        assert_eq!(s.columns.widths, [150, 150, 150, 100], "the invalid array falls back whole, not padded or cut");
+    }
+
+    #[test]
+    fn the_rescue_is_not_only_for_columns() {
+        // Another nested table: `open` is changed from its default, `print` has the wrong type.
+        let s = Settings::parse_lenient("[menu]\nopen = false\nprint = \"yes\"\n").unwrap();
+        assert!(!s.menu.open, "the valid menu choice is kept");
+        assert!(!s.menu.print, "the unreadable menu choice falls back to its default");
+    }
+
+    #[test]
+    fn a_free_map_keeps_its_valid_entries() {
+        let s = Settings::parse_lenient("[convert_defaults]\n\"picture:JPEG\" = [1, 2]\n\"picture:PNG\" = [\"x\"]\n").unwrap();
+        assert_eq!(s.convert_defaults.get("picture:JPEG"), Some(&vec![1, 2]), "the valid entry is kept");
+        assert!(!s.convert_defaults.contains_key("picture:PNG"), "the invalid entry is dropped, not invented");
+    }
+
+    #[test]
+    fn a_dock_part_that_cannot_be_read_stays_off() {
+        // The part's default is on, but a typo must not install a keyboard hook.
+        let s = Settings::parse_lenient("shell_win_key = \"yes\"\n").unwrap();
+        assert!(!s.shell_win_key);
+    }
+
+    #[test]
+    fn a_toml_syntax_error_is_still_an_error() {
+        assert!(Settings::parse_lenient("[columns\nmodified = false\n").is_err());
     }
 }
