@@ -151,14 +151,19 @@ fn root() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()).map(|d| PathBuf::from(d).join("gvfs"))
 }
 
-/// Connects `uri` (asking for nothing: a guest or a saved login) and returns the folder it is seen at. Waits at most
-/// `limit`; run it off the UI thread.
+/// Connects `uri` (asking for nothing: a guest or a saved login) and returns the folder it is seen at; for a
+/// server (`smb://nas`), its address, which [`shares`] lists. Waits at most `limit`; run it off the UI thread.
 pub fn mount(uri: &str, limit: Duration) -> anyhow::Result<PathBuf> {
     let uri = uri.trim();
     anyhow::ensure!(is_uri(uri), "not a network address: {uri}");
     // (on KDE, KIO first: the logins KDE already has)
     if let Some(p) = crate::kio::mount(uri)? {
         return Ok(p);
+    }
+    // (a server has no folder of its own in GVfs, and mounting it again fails with "already mounted": its shares are listed
+    // instead, from the address itself, issue 5396)
+    if let Some(root) = server_root(Path::new(uri)) {
+        return Ok(root.into());
     }
     if let Some(p) = local_path(uri, limit) {
         return Ok(p);

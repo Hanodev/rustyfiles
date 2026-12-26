@@ -224,12 +224,7 @@ impl Workspace {
         #[cfg(target_os = "linux")]
         if rf_win::gvfs::is_uri(&text) {
             self.focus_active(window, cx);
-            if let Some(root) = rf_win::network::server_root(Path::new(text.trim())) {
-                // GIO server roots are browse-only virtual folders; mounting them fails when a share is already mounted (issue 5396).
-                self.navigate(Location::Path(root.into()), window, cx);
-            } else {
-                self.connect_network_place(text.trim().to_string(), None, None, window, cx);
-            }
+            self.connect_network_place(text.trim().to_string(), None, None, window, cx);
             cx.notify();
             return;
         }
