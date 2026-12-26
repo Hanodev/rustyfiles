@@ -7105,6 +7105,8 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         sw("calc-size-hover", p, s.folder_size_on_hover, |s, v| s.folder_size_on_hover = v),
     );
     v.push(needs_on(p, "calc-size-hover-on", s.item_hover_details, t!("Üzerine gelince ayrıntıları göster"), hover_size, |_, cx| settings::update(cx, |s| s.item_hover_details = true)));
+    let hover_contents = card(p, L::FolderSearch, t!("Üzerine gelince klasör içeriğini göster"), Some(t!("Doğrudan içindeki dosya ve klasör sayılarını ve birkaç adını gösterir. Ağdaki klasörler taranmaz.")), sw("folder-contents-hover", p, s.folder_contents_on_hover, |s, v| s.folder_contents_on_hover = v));
+    v.push(needs_on(p, "folder-contents-hover-on", s.item_hover_details, t!("Üzerine gelince ayrıntıları göster"), hover_contents, |_, cx| settings::update(cx, |s| s.item_hover_details = true)));
     v.push(card(
         p,
         L::FolderSearch,

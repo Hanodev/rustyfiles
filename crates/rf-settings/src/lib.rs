@@ -2074,6 +2074,9 @@ pub struct Settings {
     /// and the card's Size line shows the running total. The card's own wait (`ITEM_TIP_DELAY`) is the only one, so passing over
     /// folders measures nothing; the walk stops with the card. With `item_hover_details` off the switch is not shown.
     pub folder_size_on_hover: bool,
+    /// Show direct child counts and names in a folder's hover card.
+    #[serde(default)]
+    pub folder_contents_on_hover: bool,
     /// Our own parallel engine for copies, moves to other drives and permanent deletes
     /// (off: Windows' engine for everything, like Explorer).
     pub fast_file_ops: bool,
@@ -3230,6 +3233,7 @@ impl Default for Settings {
             duplicates_min_mb: 1,
             folder_size_on_disk: false,
             folder_size_on_hover: false,
+            folder_contents_on_hover: false,
             fast_file_ops: true,
             copy_disk_kinds: Default::default(),
             fast_recycle: true,

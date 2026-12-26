@@ -261,15 +261,22 @@ fn contents_permit() -> Option<ContentsPermit> {
         }
     }
 }
+// System-only entries also stay out of the card when hidden items are off (#6300).
+fn folder_contents_accepts(filter: &rf_core::entry::Filter, entry: &Entry) -> bool {
+    (filter.show_hidden || !entry.is_system()) && filter.accepts(entry)
+}
+
 /// Reads direct children only; abandon cancelled, incomplete or very large listings.
 fn read_folder_contents(
     path: &std::path::Path,
     cancelled: &std::sync::atomic::AtomicBool,
     max_entries: usize,
+    filter: &rf_core::entry::Filter,
 ) -> Option<FolderContents> {
-    if cancelled.load(Ordering::Relaxed) {
+    if cancelled.load(Ordering::Relaxed) || rf_win::drives::is_network_path(path) {
         return None;
     }
+    let started = std::time::Instant::now();
     let mut out = FolderContents {
         files: 0,
         folders: 0,
@@ -277,11 +284,34 @@ fn read_folder_contents(
         folder_names: Vec::new(),
     };
     for (index, entry) in std::fs::read_dir(path).ok()?.enumerate() {
-        if index >= max_entries || cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        if index >= max_entries
+            || cancelled.load(std::sync::atomic::Ordering::Relaxed)
+            || started.elapsed() > std::time::Duration::from_millis(500)
+        {
             return None;
         }
         let entry = entry.ok()?;
-        let is_dir = std::fs::metadata(entry.path()).ok()?.is_dir();
+        #[cfg(windows)]
+        let attrs = {
+            use std::os::windows::fs::MetadataExt;
+            entry.metadata().ok()?.file_attributes()
+        };
+        #[cfg(not(windows))]
+        let attrs = 0;
+        #[cfg(windows)]
+        let is_dir = attrs & rf_core::entry::attrs::DIRECTORY != 0;
+        #[cfg(not(windows))]
+        let is_dir = entry.file_type().ok()?.is_dir();
+        let raw_name = entry.file_name();
+        let raw_name = raw_name.to_string_lossy();
+        let kind = if is_dir {
+            rf_core::entry::EntryKind::Dir
+        } else {
+            rf_core::entry::EntryKind::File
+        };
+        if !folder_contents_accepts(filter, &Entry::new(&raw_name, kind, 0, 0, 0, attrs)) {
+            continue;
+        }
         let mut name: String = entry
             .file_name()
             .to_string_lossy()
@@ -303,7 +333,9 @@ fn read_folder_contents(
         names.sort();
         names.truncate(3);
     }
-    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed)
+        || started.elapsed() > std::time::Duration::from_millis(500)
+    {
         None
     } else {
         Some(out)
@@ -320,6 +352,7 @@ pub struct ItemTipData {
     pub folder_size: Option<String>,
     pub media: Vec<(&'static str, String)>,
     pub(crate) contents: Option<FolderContents>,
+    pub(crate) contents_filter: rf_core::entry::Filter,
     pub git: Option<FileState>,
     pub dark: bool,
     pub owner_hwnd: isize,
@@ -559,6 +592,12 @@ fn start_folder_contents(key: ItemTipKey, data: &ItemTipData, cx: &mut App) {
     if let Some(old) = host_g(cx).contents_cancel.take() {
         old.store(true, Ordering::Relaxed);
     }
+    if !cx
+        .global::<crate::settings::Settings>()
+        .folder_contents_on_hover
+    {
+        return;
+    }
     let Some(path) = data.path.clone() else {
         return;
     };
@@ -573,13 +612,14 @@ fn start_folder_contents(key: ItemTipKey, data: &ItemTipData, cx: &mut App) {
     };
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     host_g(cx).contents_cancel = Some(cancel.clone());
+    let filter = data.contents_filter.clone();
     cx.spawn(async move |cx| {
         let worker_path = path.clone();
         let worker_cancel = cancel.clone();
         let contents = cx
             .background_spawn(async move {
                 let _permit = permit;
-                read_folder_contents(&worker_path, &worker_cancel, 10_000)
+                read_folder_contents(&worker_path, &worker_cancel, 10_000, &filter)
             })
             .await;
         cx.update(|cx| finish_folder_contents(key, path, cancel, contents, cx));
@@ -593,6 +633,12 @@ fn finish_folder_contents(
     contents: Option<FolderContents>,
     cx: &mut App,
 ) {
+    if !cx
+        .global::<crate::settings::Settings>()
+        .folder_contents_on_hover
+    {
+        return;
+    }
     let Some(h) = cx.try_global::<HoverTipHost>() else {
         return;
     };
@@ -894,7 +940,22 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         let _cleanup = Cleanup(path.clone());
         let cancelled = AtomicBool::new(false);
-        let empty = super::read_folder_contents(&path, &cancelled, 6).unwrap();
+        let filter = rf_core::entry::Filter::default();
+        let system = rf_core::entry::Entry::new(
+            "System.txt",
+            rf_core::entry::EntryKind::File,
+            0,
+            0,
+            0,
+            rf_core::entry::attrs::SYSTEM,
+        );
+        assert!(!super::folder_contents_accepts(&filter, &system));
+        let visible = rf_core::entry::Filter {
+            show_hidden: true,
+            ..Default::default()
+        };
+        assert!(super::folder_contents_accepts(&visible, &system));
+        let empty = super::read_folder_contents(&path, &cancelled, 6, &filter).unwrap();
         assert_eq!((empty.files, empty.folders), (0, 0));
         for name in ["z.txt", "a.txt", "c.txt", "b.txt"] {
             std::fs::write(path.join(name), "").unwrap();
@@ -903,7 +964,7 @@ mod tests {
             std::fs::create_dir(path.join(name)).unwrap();
         }
         std::fs::write(path.join("a-dir").join("nested"), "").unwrap();
-        let contents = super::read_folder_contents(&path, &cancelled, 6).unwrap();
+        let contents = super::read_folder_contents(&path, &cancelled, 6, &filter).unwrap();
         assert_eq!((contents.files, contents.folders), (4, 2));
         assert_eq!(
             contents.file_names,
@@ -925,14 +986,31 @@ mod tests {
             super::content_value(contents.folders, &contents.folder_names),
             "2: a-dir, b-dir"
         );
-        assert!(super::read_folder_contents(&path, &cancelled, 5).is_none());
+        assert!(super::read_folder_contents(&path, &cancelled, 5, &filter).is_none());
         cancelled.store(true, Ordering::Relaxed);
-        assert!(super::read_folder_contents(&path, &cancelled, 6).is_none());
+        assert!(super::read_folder_contents(&path, &cancelled, 6, &filter).is_none());
         cancelled.store(false, Ordering::Relaxed);
-        assert!(super::read_folder_contents(&path.join("missing"), &cancelled, 6).is_none());
+        assert!(
+            super::read_folder_contents(&path.join("missing"), &cancelled, 6, &filter).is_none()
+        );
         std::fs::write(path.join("0".repeat(121)), "").unwrap();
-        let contents = super::read_folder_contents(&path, &cancelled, 7).unwrap();
+        let contents = super::read_folder_contents(&path, &cancelled, 7, &filter).unwrap();
         assert_eq!(contents.file_names[0], format!("{}…", "0".repeat(40)));
+        std::fs::write(path.join(".secret"), "").unwrap();
+        std::fs::write(path.join("hide-me.txt"), "").unwrap();
+        let visible = rf_core::entry::Filter {
+            dot_hidden: true,
+            hide_names: vec!["hide-me.txt".to_string()],
+            ..Default::default()
+        };
+        let contents = super::read_folder_contents(&path, &cancelled, 9, &visible).unwrap();
+        assert_eq!((contents.files, contents.folders), (5, 2));
+        let all = rf_core::entry::Filter {
+            show_hidden: true,
+            ..Default::default()
+        };
+        let contents = super::read_folder_contents(&path, &cancelled, 9, &all).unwrap();
+        assert_eq!((contents.files, contents.folders), (7, 2));
     }
 
     #[test]

@@ -8698,6 +8698,13 @@ impl FolderView {
                 folder_size,
                 media,
                 contents: None,
+                contents_filter: rf_core::entry::Filter {
+                    show_hidden: self.filter.show_hidden,
+                    show_system: self.filter.show_system,
+                    dot_hidden: self.filter.dot_hidden,
+                    hide_names: self.filter.hide_names.clone(),
+                    ..Default::default()
+                },
                 git,
                 dark,
                 owner_hwnd,
