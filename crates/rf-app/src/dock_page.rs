@@ -847,7 +847,7 @@ fn apps_rows() -> Vec<Entry> {
             dock,
             L::Sparkles,
             t!("HyperIsland: ses, medya ve aygıtlar için açılan ada (deneysel)"),
-            Some(t!("Ses, parlaklık, kulaklık, şarj aleti, klavye dili ya da bir USB sürücü değişince orta ada büyüyüp bunu gösterir.")),
+            Some(t!("Ses, parlaklık, kulaklık, şarj aleti, klavye dili ya da bir USB sürücü değişince orta adanın üstünde bir kapsül belirip bunu gösterir.")),
             Control::Switch(|s| s.dock_hyperisland, |s, v| s.dock_hyperisland = v),
         ),
         e(

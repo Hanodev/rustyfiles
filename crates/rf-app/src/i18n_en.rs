@@ -2853,7 +2853,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Tam ekranda şarkı değişimini gizle", "Hide song changes in full screen"),
     ("Tam ekran bir oyun ya da uygulama öndeyken yeni bir şarkı başladığında HyperIsland açılmaz; tam ekrandan çıkınca şarkı bildirimleri yine görünür.", "Do not pop up HyperIsland when a new song starts over a full-screen game or app; song alerts still show outside full screen."),
     ("HyperIsland kapalı: bu ayar yalnızca HyperIsland açıkken işe yarar.", "HyperIsland is off: this setting only does something while HyperIsland is on."),
-    ("Ses, parlaklık, kulaklık, şarj aleti, klavye dili ya da bir USB sürücü değişince orta ada büyüyüp bunu gösterir.", "When the volume, brightness, a headset, the charger, the keyboard language or a USB drive changes, the middle island grows and shows it."),
+    ("Ses, parlaklık, kulaklık, şarj aleti, klavye dili ya da bir USB sürücü değişince orta adanın üstünde bir kapsül belirip bunu gösterir.", "When the volume, brightness, a headset, the charger, the keyboard language or a USB drive changes, a capsule above the middle island shows it."),
     ("Simge üzerinde pencere önizlemesi", "Window previews on icons"),
     ("Dock'taki çalışan bir uygulamanın simgesinde fareyi bir an bekletince, o uygulamanın pencereleri canlı küçük resimlerle üstte görünür: pencereye tıklayınca öne gelir, x pencereyi kapatmasını ister.", "Rest the pointer on a running app's icon in the dock and its windows appear above it as live thumbnails: clicking a window brings it to the front, the x asks it to close."),
     ("Önizlemede orta tıkla pencereyi kapat", "Middle click closes a window in the preview"),
