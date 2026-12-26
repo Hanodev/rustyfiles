@@ -5461,6 +5461,10 @@ impl FolderView {
                 self.focus_walk = false;
                 let line = self.scroll_line(found[0]);
                 self.scroll.scroll_to_item(line, ScrollStrategy::Center);
+                // (the List filled column by column scrolls sideways, and only once its columns are made again with what arrived: issue 6332)
+                if self.view_mode == ViewMode::Grid && self.grid_style == GridStyle::List {
+                    self.list_reveal = Some(self.entries[self.visible[found[0]] as usize].name.to_string());
+                }
                 cx.notify();
             }
             // keep waiting for the rest while the watcher catches up
