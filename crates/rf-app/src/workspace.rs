@@ -1852,9 +1852,10 @@ fn others_to_close(pinned: &[bool], keep: usize) -> Vec<usize> {
     (0..pinned.len()).filter(|i| *i != keep && !pinned[*i]).collect()
 }
 
-/// The tabs "Close tabs to the right / left" of `ix` closes; pinned tabs stay.
-fn side_to_close(pinned: &[bool], ix: usize, right: bool) -> Vec<usize> {
-    let range = if right { ix + 1..pinned.len() } else { 0..ix.min(pinned.len()) };
+/// The tabs "Close tabs to the right / left" of `ix` closes; pinned tabs stay. Right to left the first tab is the rightmost one, so
+/// the tabs after `ix` are on its left.
+fn side_to_close(pinned: &[bool], ix: usize, right: bool, rtl: bool) -> Vec<usize> {
+    let range = if right != rtl { ix + 1..pinned.len() } else { 0..ix.min(pinned.len()) };
     range.filter(|i| !pinned[*i]).collect()
 }
 
@@ -4178,7 +4179,7 @@ impl Workspace {
         if m.control || m.alt || m.platform || self.tabs.is_empty() {
             return;
         }
-        let key = keystroke.key.as_str();
+        let key = crate::rtl::key_along_reading(&keystroke.key, window.is_layout_rtl());
         match key {
             "tab" => self.cycle_ring(!m.shift, window, cx),
             "enter" | "space" if !m.shift => {
@@ -5106,7 +5107,7 @@ impl Workspace {
 
     fn close_tabs_to_side(&mut self, ix: usize, right: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(keep_left) = self.tabs.get(ix).map(|t| t.left.clone()) else { return };
-        for i in side_to_close(&self.pinned_flags(), ix, right).into_iter().rev() {
+        for i in side_to_close(&self.pinned_flags(), ix, right, gpui::layout_rtl()).into_iter().rev() {
             let tab = self.tabs.remove(i);
             self.closed.push(tab.view().read(cx).location().clone());
         }
@@ -5263,9 +5264,9 @@ impl Workspace {
             }))
             .enabled(!others_to_close(&flags, ix).is_empty()),
             Item::action(t!("Soldaki sekmeleri kapat"), MenuIcon::None, act(|ws, ix, w, cx| ws.close_tabs_to_side(ix, false, w, cx)))
-                .enabled(!side_to_close(&flags, ix, false).is_empty()),
+                .enabled(!side_to_close(&flags, ix, false, gpui::layout_rtl()).is_empty()),
             Item::action(t!("Sağdaki sekmeleri kapat"), MenuIcon::None, act(|ws, ix, w, cx| ws.close_tabs_to_side(ix, true, w, cx)))
-                .enabled(!side_to_close(&flags, ix, true).is_empty()),
+                .enabled(!side_to_close(&flags, ix, true, gpui::layout_rtl()).is_empty()),
             Item::action(t!("Yinelenen sekmeleri kapat"), MenuIcon::None, act(|ws, _, w, cx| ws.close_duplicate_tabs(w, cx)))
                 .enabled(!self.duplicates_to_close(cx).is_empty()),
             Item::action(t!("Tüm sekmeleri kapat"), MenuIcon::None, act(|ws, _, w, cx| ws.close_all_tabs(w, cx))),
@@ -16645,9 +16646,11 @@ mod pinned_tab_tests {
         let f = [true, false, false, true, false];
         assert_eq!(others_to_close(&f, 2), vec![1, 4]);
         assert_eq!(others_to_close(&f, 0), vec![1, 2, 4]);
-        assert_eq!(side_to_close(&f, 1, true), vec![2, 4]);
-        assert_eq!(side_to_close(&f, 4, false), vec![1, 2]);
-        assert!(side_to_close(&[true, true, false], 2, false).is_empty(), "nothing to close when only pinned tabs are on that side");
+        assert_eq!(side_to_close(&f, 1, true, false), vec![2, 4]);
+        assert_eq!(side_to_close(&f, 1, false, true), vec![2, 4], "right to left the later tabs are on the left");
+        assert_eq!(side_to_close(&f, 4, true, true), vec![1, 2], "and the earlier ones on the right");
+        assert_eq!(side_to_close(&f, 4, false, false), vec![1, 2]);
+        assert!(side_to_close(&[true, true, false], 2, false, false).is_empty(), "nothing to close when only pinned tabs are on that side");
         assert!(others_to_close(&[true, false], 1).is_empty());
     }
 
