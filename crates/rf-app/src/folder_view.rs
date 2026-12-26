@@ -5373,15 +5373,6 @@ impl FolderView {
                 Msg::Stage(s) => self.search_stage = Some(s),
                 Msg::LibrarySave(file, dir) => self.library_save = Some((file, dir)),
                 Msg::Done(r) => {
-                    #[cfg(target_os = "linux")]
-                    if let Err(e) = &r
-                        && let Some(root) = self.location().path().and_then(rf_win::network::server_root)
-                        && rf_win::gvfs::wants_share_login(e)
-                    {
-                        self.loading = false;
-                        cx.emit(FolderEvent::NetworkSharePassword(root, rf_win::gvfs::share_login_refused(e)));
-                        continue;
-                    }
                     done = true;
                     self.loading = false;
                     // (grouped by tag: the new listing's folders' Windows tags, issue 655)
@@ -5408,7 +5399,20 @@ impl FolderView {
                     if trace_live() {
                         log::info!("live: listed {} entries in {} ms", self.entries.len(), self.load_started.elapsed().as_millis());
                     }
-                    if let Err(e) = r {
+                    // a server's shares that want a login: the workspace asks for it, then they are listed again. Said here too, or
+                    // the list left by Cancel reads as an empty folder
+                    #[cfg(target_os = "linux")]
+                    let asked = match (&r, self.location().path().and_then(rf_win::network::server_root)) {
+                        (Err(e), Some(root)) if rf_win::gvfs::wants_share_login(e) => {
+                            self.error = Some(t!("This server asks for a password. Refresh to sign in.").to_string());
+                            cx.emit(FolderEvent::NetworkSharePassword(root, rf_win::gvfs::share_login_refused(e)));
+                            true
+                        }
+                        _ => false,
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let asked = false;
+                    if let Err(e) = r && !asked {
                         if self.location().cloud_address().is_some() {
                             self.error = Some(e);
                         } else if let Some(rest) = e.strip_prefix(crate::archive_view::PASSWORD_MARK) {
