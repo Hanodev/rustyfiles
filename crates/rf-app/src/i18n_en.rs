@@ -3022,6 +3022,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Yalnızca kenar çubuğunda gizle", "Hide from the sidebar only"),
     ("Gizli yerler (bulut ve Linux)", "Hidden places (cloud and Linux)"),
     ("Ağ sürücülerinde de hesapla", "On network drives too"),
+    ("Üzerine gelince klasör içeriğini göster", "Show folder contents on hover"),
+    ("Doğrudan içindeki dosya ve klasör sayılarını ve birkaç adını gösterir. Ağdaki klasörler taranmaz.", "Shows counts and a few names of direct files and folders. Network folders are not scanned."),
     ("Üzerine gelince klasör boyutlarını hesapla", "Calculate folder sizes on hover"),
     ("Boyutu henüz bilinmiyorsa klasörün boyutunu üzerine gelince ayrıntı kutusunda otomatik olarak hesaplar", "Automatically calculates a folder's size in the details box on hover when it is not known yet."),
     ("Boyut hesaplanıyor…", "Calculating size…"),
