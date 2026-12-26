@@ -10817,10 +10817,14 @@ impl Workspace {
                             use crate::fluent_menu::{Item, Menu, MenuIcon};
                             cx.stop_propagation();
                             let name = name.clone();
+                            let again = name.clone();
+                            let reconnect = Item::action(crate::hyperdrive::account::reconnect_label(), MenuIcon::Lucide(L::RefreshCw), move |window, cx| {
+                                crate::hyperdrive::account::reconnect(again.clone(), window, cx);
+                            });
                             let remove = Item::action(crate::hyperdrive::account::remove_label(), MenuIcon::Lucide(L::Trash), move |window, cx| {
                                 crate::hyperdrive::account::remove(name.clone(), window, cx);
                             });
-                            crate::fluent_menu::show(Menu { quick: Vec::new(), items: vec![remove] }, window.mouse_position(), window, cx);
+                            crate::fluent_menu::show(Menu { quick: Vec::new(), items: vec![reconnect, remove] }, window.mouse_position(), window, cx);
                         }))
                         .id(("sb-hyperdrive", i)).role(Role::ListItem).aria_label(name.clone())
                         .when(root.is_none(), |d| d.opacity(0.5))

@@ -118,7 +118,7 @@ fn start(generation: u64, setup: Setup, window: &mut Window, cx: &mut App) -> Re
     Ok(())
 }
 
-/// Why the account cannot be taken out now: another setup holds rclone's list, it stands as a drive, or files are on their way.
+/// Why the account cannot be taken out or signed in again now: another setup holds rclone's list, it stands as a drive, or files are on their way.
 fn removable(state: &super::Manager, generation: u64, name: &str) -> Result<(), &'static str> {
     if state.generation != generation || !matches!(&state.accounts, Accounts::Ready(names) if names.iter().any(|n| n == name)) {
         return Err(t!("hyperdrive hesapları değişti. Hesapları yenileyip tekrar deneyin."));
@@ -128,6 +128,24 @@ fn removable(state: &super::Manager, generation: u64, name: &str) -> Result<(), 
     if state.transfers != 0 { return Err(t!("hyperdrive aktarımı sürüyor. Bittiğinde yeniden deneyin.")); }
     Ok(())
 }
+
+/// "Reconnect" of an account's menu (issue 5914): the sign-in is done again and the account keeps its name, its settings and its drive
+/// letter. rclone asks what it asked when the account was added.
+pub(crate) fn reconnect(name: String, window: &mut Window, cx: &mut App) {
+    let generation = {
+        let state = MANAGER.lock();
+        if let Err(why) = removable(&state, state.generation, &name) {
+            drop(state);
+            return prompt::notice(reconnect_label(), why.into(), window, cx);
+        }
+        state.generation
+    };
+    if let Err(why) = start(generation, Setup::again(name), window, cx) {
+        prompt::notice(reconnect_label(), why, window, cx);
+    }
+}
+
+pub(crate) fn reconnect_label() -> &'static str { t!("Yeniden bağlan") }
 
 /// "Remove account" of an account's menu (issues 5914 and 6333: one added by mistake, or one that signs in and does not open, stayed
 /// in the sidebar for good). Asks first; only rustyfiles' own list of accounts changes, nothing in the cloud.
@@ -186,6 +204,7 @@ fn delete(generation: u64, name: &str) -> Result<(), CloudError> {
     let asked = client.post(Request::Delete(name), REQUEST);
     // rclone's own list says whether it is gone, whatever the answer was
     let names = client.list_remotes(None);
+    let _ = client.post(Request::Forget, CONTROL);
     let gone = names.as_ref().is_ok_and(|names| !names.iter().any(|n| n == name));
     MANAGER.lock().publish(generation, names.map(Into::into));
     if gone { Ok(()) } else { Err(asked.err().unwrap_or(CloudError::InvalidReply)) }
@@ -210,7 +229,12 @@ fn run(generation: u64, setup: Setup, tracker: &Tracker, questions: mpsc::Unboun
         .open(dir.join("setup.lock")).map_err(|_| disconnected())?;
     lock.try_lock().map_err(|_| anyhow!(busy()))?;
     let names = client.list_remotes(None).map_err(|_| disconnected())?;
-    if let Err(message) = check_name(&setup.name, &names) {
+    let fits = if setup.is_again() {
+        names.contains(&setup.name).then_some(()).ok_or(t!("hyperdrive hesapları değişti. Hesapları yenileyip tekrar deneyin."))
+    } else {
+        check_name(&setup.name, &names)
+    };
+    if let Err(message) = fits {
         MANAGER.lock().publish(generation, Ok(names.into()));
         bail!("{}", message);
     }
@@ -244,6 +268,7 @@ fn run(generation: u64, setup: Setup, tracker: &Tracker, questions: mpsc::Unboun
         Ok(reply)
     }, Instant::now, std::thread::sleep);
     drop(questions);
+    let _ = client.post(Request::Forget, CONTROL);
     if matches!(result, Ok(false)) && let Some(retitle) = &tracker.retitle {
         retitle(t!("Yeniden denemeden önce hyperdrive hesaplarını kontrol edin.").into());
     }
@@ -412,6 +437,13 @@ pub(super) struct Setup {
 }
 
 impl Setup {
+    /// The sign-in of an account that is there. Its kind is in rclone's own list, so none is named here.
+    fn again(name: String) -> Self {
+        Self { name, backend: String::new(), parameters: json!({}) }
+    }
+
+    pub(super) fn is_again(&self) -> bool { self.backend.is_empty() }
+
     fn google(name: &str, read_only: bool, id: &str, secret: &str) -> Self {
         let scope = if read_only { "drive.readonly" } else { "drive" };
         let mut parameters = json!({"scope":scope});
@@ -425,7 +457,7 @@ impl Setup {
     pub(super) fn body(&self, answer: Option<(&str, &str)>) -> Value {
         // Presets skip the common option list, never the backend's own
         // questions. Other backends supply all fields, including passwords.
-        let all = !matches!(self.backend.as_str(), "drive" | "onedrive" | "dropbox");
+        let all = !matches!(self.backend.as_str(), "" | "drive" | "onedrive" | "dropbox");
         // Said with every answer too: without it rclone 1.76 takes the answer and returns an empty object in place of the next question,
         // so the setup ended in an error right after the first field, SFTP's host (Discord, 2026-12-25).
         let mut opt = json!({"all":all, "obscure":true, "nonInteractive":true});
@@ -435,7 +467,7 @@ impl Setup {
             opt["result"] = json!(result);
         }
         let mut body = json!({"name":self.name, "parameters":self.parameters, "opt":opt, "_async":true});
-        if answer.is_none() { body["type"] = json!(self.backend); }
+        if answer.is_none() && !self.is_again() { body["type"] = json!(self.backend); }
         body
     }
 }
@@ -670,6 +702,18 @@ mod tests {
         }, Instant::now, |_| panic!());
         assert!(!result.unwrap());
         assert_eq!(calls, ["config/create","job/stop","config/oauthstop","job/status"]);
+    }
+
+    #[test]
+    fn signing_in_again_changes_the_account_that_is_there() {
+        let again = Setup::again("Work".into());
+        let (method, body, _) = Request::Create(&again).parts();
+        assert_eq!(method, "config/update", "config/create would start the account over");
+        assert!(body.get("type").is_none());
+        assert_eq!(body["parameters"], json!({}), "nothing of the account's own settings is sent");
+        assert_eq!(body["opt"]["all"], false, "the sign-in's own questions, not every field");
+        assert_eq!(Request::Create(&setup()).parts().0, "config/create");
+        assert_eq!(Request::Forget.parts().0, "fscache/clear");
     }
 
     #[test]

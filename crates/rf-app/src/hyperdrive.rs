@@ -596,10 +596,14 @@ enum Request<'a> {
     Probe,
     Accounts,
     Providers,
+    /// A new account, or the sign-in of one that is there (`Setup::again`).
     Create(&'a account::Setup),
     Continue(&'a account::Setup, &'a str, &'a str),
     /// Takes an account out of rclone's list of them; what is in the cloud stays.
     Delete(&'a str),
+    /// rclone keeps a connection it has made, with the sign-in it was made with: MEASURED with 1.76.1, an account that was changed
+    /// went on showing the old place until this.
+    Forget,
     StopOAuth,
     Mount(&'a str, char, bool),
     Unmount(char),
@@ -621,9 +625,10 @@ impl Request<'_> {
         match self {
             Self::Probe | Self::Accounts => ("config/listremotes", json!({}), MAX_REPLY),
             Self::Providers => ("config/providers", json!({}), MAX_LIST),
-            Self::Create(setup) => ("config/create", setup.body(None), MAX_REPLY),
+            Self::Create(setup) => (if setup.is_again() { "config/update" } else { "config/create" }, setup.body(None), MAX_REPLY),
             Self::Continue(setup, state, result) => ("config/update", setup.body(Some((state, result))), MAX_REPLY),
             Self::Delete(name) => ("config/delete", json!({"name": name}), MAX_REPLY),
+            Self::Forget => ("fscache/clear", json!({}), MAX_REPLY),
             Self::StopOAuth => ("config/oauthstop", json!({}), MAX_REPLY),
             Self::Mount(name, letter, read_only) => ("mount/mount", json!({
                 "fs": format!("{name}:"), "mountPoint": format!("{letter}:"),
