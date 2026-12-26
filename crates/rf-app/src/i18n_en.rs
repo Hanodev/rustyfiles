@@ -631,6 +631,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Tarayıcı uzantısı", "Browser extension"),
     ("Tarayıcının indirmelerini hyperdownload'a verir. Henüz mağazalarda değil, elle yüklenir: tarayıcınızın düğmesine basın (klasör hazırlanır, yolu panoya kopyalanır, tarayıcı açılır). Tarayıcıda adres çubuğuna chrome://extensions yazın (Edge: edge://extensions, Brave: brave://extensions), Geliştirici modunu açın, \"Paketlenmemiş öğe yükle\"ye basın ve klasör kutusuna yolu yapıştırın.", "Hands the browser's downloads to hyperdownload. It is not in the stores yet and is loaded by hand: press your browser's button (the folder is put ready, its path is copied to the clipboard, the browser opens). In the browser type chrome://extensions into the address bar (Edge: edge://extensions, Brave: brave://extensions), switch on Developer mode, press \"Load unpacked\" and paste the path into the folder box."),
     ("Hazır olan sürüm:", "Version put ready:"),
+    ("Klasörü hazırla ve yolunu kopyala", "Prepare the folder and copy its path"),
     ("Chrome, Edge, Brave, Yandex Browser, Vivaldi ya da Opera bulunamadı.", "Chrome, Edge, Brave, Yandex Browser, Vivaldi or Opera was not found."),
     ("Shift+tık: seçenekler", "Shift+click: options"),
     ("{format} biçimine dönüştür", "Convert to {format}"),

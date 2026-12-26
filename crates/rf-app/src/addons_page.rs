@@ -973,9 +973,14 @@ fn extension_card(info: &AddonInfo, p: &Palette, cx: &mut App) -> Option<AnyElem
         div().text_sm().text_color(p.text_secondary).child(t!("Hazırlanıyor…")).into_any_element()
     } else {
         let mut row = h_flex().gap_2();
+        // (with no browser found the folder and its path can still be had, for one that isn't known here)
+        if browsers.is_empty() {
+            let info = info.clone();
+            row = row.child(button("hd-extension-folder", p, t!("Klasörü hazırla ve yolunu kopyala"), move |_, cx| load_extension(info.clone(), None, cx)));
+        }
         for b in browsers {
             let (info, exe) = (info.clone(), b.exe);
-            row = row.child(button(SharedString::from(format!("hd-extension-{}", b.name)), p, b.name, move |_, cx| load_extension(info.clone(), exe.clone(), cx)));
+            row = row.child(button(SharedString::from(format!("hd-extension-{}", b.name)), p, b.name, move |_, cx| load_extension(info.clone(), Some(exe.clone()), cx)));
         }
         row.into_any_element()
     };
@@ -983,8 +988,8 @@ fn extension_card(info: &AddonInfo, p: &Palette, cx: &mut App) -> Option<AnyElem
 }
 
 /// A browser's button of [`extension_card`]: the folder ready (as it is when it already is this version's), its path on the
-/// clipboard, the browser open.
-fn load_extension(info: AddonInfo, exe: std::path::PathBuf, cx: &mut App) {
+/// clipboard, the browser open (when one was found).
+fn load_extension(info: AddonInfo, exe: Option<std::path::PathBuf>, cx: &mut App) {
     let key = extension_key(&info.id);
     let st = state(cx);
     st.errors.remove(&key);
@@ -1003,7 +1008,7 @@ fn load_extension(info: AddonInfo, exe: std::path::PathBuf, cx: &mut App) {
             let failed = match got {
                 Ok(dir) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(dir.to_string_lossy().into_owned()));
-                    std::process::Command::new(&exe).spawn().err().map(|e| format!("{}: {e}", exe.display()))
+                    exe.and_then(|exe| std::process::Command::new(&exe).spawn().err().map(|e| format!("{}: {e}", exe.display())))
                 }
                 Err(e) => Some(e),
             };
