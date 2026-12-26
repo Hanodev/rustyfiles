@@ -37,6 +37,8 @@ mod device_preview;
 // commands typed into the address field (setting `address_commands`): what the Enter handler does with text that is not a place
 #[path = "address_cmd.rs"]
 mod address_cmd;
+#[cfg(target_os = "linux")]
+pub(crate) use address_cmd::network_trouble;
 // a tab dragged onto the edge of the folder splits the view (discussion 3230)
 #[path = "tab_split.rs"]
 mod tab_split;
@@ -4248,12 +4250,18 @@ impl Workspace {
             tab.update(cx, |v, cx| v.set_picking(pk.patterns(), pk.folders_only(), cx));
         }
         let sub = cx.subscribe_in(&tab, window, |this, emitter, ev: &FolderEvent, window, cx| match ev {
+            #[cfg(target_os = "linux")]
+            FolderEvent::NetworkSharePassword(root, refused) => this.ask_share_password(root.clone(), *refused, emitter.clone(), window, cx),
             FolderEvent::Picked(paths) => crate::picker::picked(this, paths.clone(), window, cx),
             FolderEvent::PickerText(text) => crate::picker::pasted_text(this, text, window, cx),
             FolderEvent::SidebarMenu(path) => this.sidebar_menu(path.clone(), window, cx),
             FolderEvent::NetworkMenu => this.network_menu(window, cx),
             #[cfg(target_os = "linux")]
-            FolderEvent::ConnectNetwork(uri, open) => this.connect_network_place(uri.clone(), None, open.map(|open| (emitter.downgrade(), open)), window, cx),
+            FolderEvent::ConnectNetwork(uri, open) => {
+                // (GVfs signs in to each share anew: the password its server accepted is tried before asking for one again)
+                let password = emitter.read(cx).share_password(uri);
+                this.connect_network_place(uri.clone(), password, open.map(|open| (emitter.downgrade(), open)), window, cx)
+            }
             FolderEvent::ToOtherPane(kind, paths) => {
                 if let Some(other) = this.other_pane(emitter) {
                     let dest = match other.read(cx).location() {
