@@ -70,16 +70,21 @@ pub fn share_names(listing: &str) -> Vec<String> {
 pub fn shares(root: &str, password: Option<&str>, limit: Duration) -> std::io::Result<Vec<String>> {
     let result = match password {
         Some(password) => list_with_password(root, password, limit),
-        None => run_gio(&["list", root], limit).map_err(|e| anyhow::anyhow!("{e}")),
+        None => run_gio(&["list", root], limit).or_else(|_| {
+            // (gio lists a server only once it is mounted. One mounted meanwhile, "already mounted" here, is listed all the same)
+            let mounted = run_gio(&["mount", "-a", root], limit);
+            run_gio(&["list", root], limit).map_err(|e| anyhow::anyhow!("{root}: {}", why_not(&mounted.err().unwrap_or(e), host_resolves(root))))
+        }),
     }
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
     Ok(share_names(&result))
 }
 
-/// Lists an SMB server root with `password`; gio's terminal questions are answered off the UI thread.
+/// Mounts an SMB server root with `password` and lists it (`gio list` never asks for a login, it only fails); gio's terminal
+/// questions are answered off the UI thread.
 fn list_with_password(root: &str, password: &str, limit: Duration) -> anyhow::Result<String> {
     let mut child = Command::new("gio")
-        .args(["list", root])
+        .args(["mount", root])
         .env("LC_ALL", "C")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -139,8 +144,13 @@ fn list_with_password(root: &str, password: &str, limit: Duration) -> anyhow::Re
     if let Some(mut e) = child.stderr.take() {
         let _ = e.read_to_string(&mut err);
     }
+    // (listed whatever the mount said: a server that is already mounted fails to mount)
+    if let Ok(listing) = run_gio(&["list", root], limit) {
+        return Ok(listing);
+    }
+    // (gio ends well when its questions run out, even with nothing mounted)
     if status.success() {
-        return Ok(printed);
+        anyhow::bail!("{root}: {WRONG_LOGIN}");
     }
     let reason = err.trim().rsplit(": ").next().unwrap_or("").trim();
     anyhow::bail!("{root}: {}", if reason.is_empty() { "could not connect" } else { reason })
