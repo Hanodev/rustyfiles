@@ -8531,9 +8531,9 @@ impl FolderView {
         // Ctrl+double-click on a folder opens a new tab through the middle-click path (discussion 3256); on a file it is the
         // ordinary double-click open. Computed before any &mut call, so the borrow of the entry stays before them.
         let folderish = self.path_of(ei).is_some_and(|p| self.entries[ei as usize].is_dir() || is_lnk(&p));
-        match ctrl_double_action(cx.global::<crate::settings::Settings>().ctrl_double_new_tab, ev.modifiers.control, double, self.picking, folderish) {
+        match ctrl_double_action(self.ctrl_double_on(cx), ev.modifiers.control, double, self.picking, folderish) {
             CtrlDouble::NewTab => {
-                self.middle_open(vi, ev.modifiers.shift, ev.position, cx);
+                self.open_beside(vi, self.ctrl_double_to_other_pane(cx), ev.modifiers.shift, ev.position, cx);
                 return;
             }
             CtrlDouble::OpenEntry => {
@@ -8994,9 +8994,10 @@ impl FolderView {
     /// A click on a row of a column beside the list's own (`second`: the second of a double click).
     fn column_row_click(&mut self, dir: PathBuf, name: String, is_dir: bool, second: bool, ctrl: bool, cx: &mut Context<Self>) {
         // Ctrl+double-click on a folder opens a new tab (discussion 3256), as the column's middle click does: always in front
-        if second && ctrl && is_dir {
+        if second && ctrl && is_dir && self.ctrl_double_on(cx) {
             self.col_pick = None;
-            cx.emit(FolderEvent::OpenInNewTab(Location::Path(dir.join(name))));
+            let place = Location::Path(dir.join(name));
+            cx.emit(if self.ctrl_double_to_other_pane(cx) { FolderEvent::OpenInOtherPane(place) } else { FolderEvent::OpenInNewTab(place) });
         } else if second {
             self.finish_col_pick(cx);
         } else if hand_cursor(cx.global::<crate::settings::Settings>().single_click, is_dir) {
@@ -9029,7 +9030,7 @@ impl FolderView {
             self.navigate(Location::Path(dir), cx);
         } else if !double {
             self.finish_col_pick(cx);
-        } else if cx.global::<crate::settings::Settings>().double_click_up && !(ev.modifiers.control && cx.global::<crate::settings::Settings>().ctrl_double_new_tab) {
+        } else if cx.global::<crate::settings::Settings>().double_click_up && !(ev.modifiers.control && self.ctrl_double_on(cx)) {
             self.up(cx);
         }
     }
@@ -10524,6 +10525,21 @@ impl FolderView {
     /// with Shift held, the other way this once, as in browsers: a key that turns the choice
     /// round for one click.
     fn middle_open(&mut self, vi: usize, shift: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.open_beside(vi, false, shift, at, cx);
+    }
+
+    /// Whether Ctrl+double-click on a folder goes to the other pane (`ctrl_double_other_pane`) and not to a new tab.
+    fn ctrl_double_to_other_pane(&self, cx: &App) -> bool {
+        self.dual && cx.global::<crate::settings::Settings>().ctrl_double_other_pane
+    }
+
+    /// Whether Ctrl+double-click is a gesture of its own in this pane.
+    fn ctrl_double_on(&self, cx: &App) -> bool {
+        self.ctrl_double_to_other_pane(cx) || cx.global::<crate::settings::Settings>().ctrl_double_new_tab
+    }
+
+    /// Opens the item at `vi` in the other pane of a split tab (`other_pane`), or in a new tab.
+    fn open_beside(&mut self, vi: usize, other_pane: bool, shift: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(&ei) = self.visible.get(vi) else {
             self.middle_item_hit = true;
             return;
@@ -10533,7 +10549,11 @@ impl FolderView {
             return;
         };
         let front = cx.global::<crate::settings::Settings>().focus_new_tab != shift;
-        let tab = move |loc: Location| if front { FolderEvent::OpenInFrontTab(loc) } else { FolderEvent::OpenInBackgroundTab(loc) };
+        let tab = move |loc: Location| match (other_pane, front) {
+            (true, _) => FolderEvent::OpenInOtherPane(loc),
+            (false, true) => FolderEvent::OpenInFrontTab(loc),
+            (false, false) => FolderEvent::OpenInBackgroundTab(loc),
+        };
         if self.entries[ei as usize].is_dir() {
             cx.stop_propagation();
             cx.emit(tab(Location::Path(p)));
@@ -12484,7 +12504,7 @@ impl FolderView {
                             } else if !double && this.finish_col_pick(cx) {
                                 return;
                             }
-                            if double && cx.global::<crate::settings::Settings>().double_click_up && !(ev.modifiers.control && cx.global::<crate::settings::Settings>().ctrl_double_new_tab) {
+                            if double && cx.global::<crate::settings::Settings>().double_click_up && !(ev.modifiers.control && this.ctrl_double_on(cx)) {
                                 this.up(cx);
                                 return;
                             }
@@ -15296,7 +15316,7 @@ fn static_column(
                                 let (dir, name) = (dir.clone(), e.name.to_string());
                                 move |ev: &ClickEvent, _, cx| {
                                     let second = is_second_click(ev.click_count());
-                                    let ctrl = ev.modifiers().control && cx.global::<crate::settings::Settings>().ctrl_double_new_tab;
+                                    let ctrl = ev.modifiers().control;
                                     view.update(cx, |v, cx| v.column_row_click(dir.clone(), name.clone(), is_dir, second, ctrl, cx));
                                 }
                             });

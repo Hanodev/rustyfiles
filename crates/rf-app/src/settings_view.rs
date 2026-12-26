@@ -6634,6 +6634,13 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Bir klasöre Ctrl ile çift tıklamak onu yeni sekmede açar; dosyalar normal şekilde açılır. Kapalıyken Ctrl+çift tıklama Explorer’daki gibi davranır.")),
         sw("ctrl-dbl-tab", p, s.ctrl_double_new_tab, |s, v| s.ctrl_double_new_tab = v),
     ));
+    v.push(card(
+        p,
+        L::Columns2,
+        t!("Çift bölmede Ctrl+çift tıklamayla klasörü diğer bölmede aç"),
+        Some(t!("Klasör diğer bölmede açılır, bu bölme olduğu yerde kalır. Tek bölmede yukarıdaki ayar geçerlidir.")),
+        sw("ctrl-dbl-pane", p, s.ctrl_double_other_pane, |s, v| s.ctrl_double_other_pane = v),
+    ));
     // (This PC opens Home, which lists the drives too; on by default since 1.3.1, the switch brings This PC back)
     v.push(card(
         p,
