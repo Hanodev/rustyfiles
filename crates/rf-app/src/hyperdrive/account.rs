@@ -118,6 +118,79 @@ fn start(generation: u64, setup: Setup, window: &mut Window, cx: &mut App) -> Re
     Ok(())
 }
 
+/// Why the account cannot be taken out now: another setup holds rclone's list, it stands as a drive, or files are on their way.
+fn removable(state: &super::Manager, generation: u64, name: &str) -> Result<(), &'static str> {
+    if state.generation != generation || !matches!(&state.accounts, Accounts::Ready(names) if names.iter().any(|n| n == name)) {
+        return Err(t!("hyperdrive hesapları değişti. Hesapları yenileyip tekrar deneyin."));
+    }
+    if state.configuring { return Err(busy()); }
+    if state.drives.holds(name) { return Err(t!("Önce hyperdrive sürücülerini ayırın.")); }
+    if state.transfers != 0 { return Err(t!("hyperdrive aktarımı sürüyor. Bittiğinde yeniden deneyin.")); }
+    Ok(())
+}
+
+/// "Remove account" of an account's menu (issues 5914 and 6333: one added by mistake, or one that signs in and does not open, stayed
+/// in the sidebar for good). Asks first; only rustyfiles' own list of accounts changes, nothing in the cloud.
+pub(crate) fn remove(name: String, window: &mut Window, cx: &mut App) {
+    let generation = {
+        let state = MANAGER.lock();
+        if let Err(why) = removable(&state, state.generation, &name) {
+            drop(state);
+            return prompt::notice(remove_label(), why.into(), window, cx);
+        }
+        state.generation
+    };
+    let text = t!("{name} hesabı rustyfiles'tan kaldırılır. Buluttaki dosya ve klasörler olduğu gibi kalır.").replace("{name}", &name);
+    prompt::show(remove_label(), Some(text), None, vec![
+        Button::new(t!("Kaldır"), Kind::Danger, move |_, window, cx| {
+            {
+                let mut state = MANAGER.lock();
+                removable(&state, generation, &name)?;
+                state.configuring = true;
+            }
+            let reservation = Reservation;
+            let owner = window.window_handle();
+            let name = name.clone();
+            cx.spawn(async move |cx| {
+                let account = name.clone();
+                let done = cx.background_spawn(async move {
+                    let _reservation = reservation;
+                    delete(generation, &account)
+                }).await;
+                let _ = owner.update(cx, |_, window, cx| {
+                    match done {
+                        Ok(()) => crate::settings::update(cx, |s| { s.hyperdrive_letters.remove(&name); }),
+                        Err(e) => {
+                            log::warn!("hyperdrive: an account could not be removed: {e:?}");
+                            prompt::notice(remove_label(), t!("hyperdrive hesabı kaldırılamadı.").into(), window, cx);
+                        }
+                    }
+                    cx.refresh_windows();
+                });
+            }).detach();
+            Ok(())
+        }),
+        Button::cancel(),
+    ], window, cx);
+}
+
+pub(crate) fn remove_label() -> &'static str { t!("Hesabı kaldır") }
+
+fn delete(generation: u64, name: &str) -> Result<(), CloudError> {
+    let client = connect()?;
+    if client.generation != generation { return Err(CloudError::Disconnected); }
+    // (the same lock as a setup's: another window of rustyfiles may be writing the list)
+    let lock = std::fs::File::options().create(true).truncate(false).write(true)
+        .open(super::data_dir().ok_or(CloudError::Disconnected)?.join("setup.lock")).map_err(|_| CloudError::Disconnected)?;
+    lock.try_lock().map_err(|_| CloudError::Busy)?;
+    let asked = client.post(Request::Delete(name), REQUEST);
+    // rclone's own list says whether it is gone, whatever the answer was
+    let names = client.list_remotes(None);
+    let gone = names.as_ref().is_ok_and(|names| !names.iter().any(|n| n == name));
+    MANAGER.lock().publish(generation, names.map(Into::into));
+    if gone { Ok(()) } else { Err(asked.err().unwrap_or(CloudError::InvalidReply)) }
+}
+
 fn uncertain() -> anyhow::Error {
     anyhow!(t!("hyperdrive hesabının eklenip eklenmediği doğrulanamadı. Tekrar denemeden önce hesapları kontrol edin."))
 }
@@ -446,7 +519,7 @@ fn google_access(generation: u64, name: String, id: String, secret: String, wind
 
 #[cfg(test)]
 mod tests {
-    use super::{CloudError, Request, Setup, Tracker, check_name, configure, json, next, providers};
+    use super::{Accounts, CloudError, Request, Setup, Tracker, check_name, configure, json, next, providers, removable};
     use std::sync::atomic::Ordering;
     use std::time::Instant;
 
@@ -597,5 +670,20 @@ mod tests {
         }, Instant::now, |_| panic!());
         assert!(!result.unwrap());
         assert_eq!(calls, ["config/create","job/stop","config/oauthstop","job/status"]);
+    }
+
+    #[test]
+    fn an_account_goes_only_when_nothing_uses_it() {
+        let mut state = super::super::Manager { generation: 7, accounts: Accounts::Ready(["Work".to_string()].into()), ..Default::default() };
+        assert!(removable(&state, 7, "Work").is_ok());
+        assert!(removable(&state, 6, "Work").is_err(), "the list was read again since");
+        assert!(removable(&state, 7, "Other").is_err());
+        state.transfers = 1;
+        assert!(removable(&state, 7, "Work").is_err(), "files are on their way");
+        state.transfers = 0;
+        state.configuring = true;
+        assert!(removable(&state, 7, "Work").is_err(), "another setup writes the list");
+        assert_eq!(Request::Delete("Work").parts().0, "config/delete");
+        assert_eq!(Request::Delete("Work").parts().1, json!({"name": "Work"}));
     }
 }

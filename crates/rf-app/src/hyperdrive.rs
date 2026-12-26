@@ -598,6 +598,8 @@ enum Request<'a> {
     Providers,
     Create(&'a account::Setup),
     Continue(&'a account::Setup, &'a str, &'a str),
+    /// Takes an account out of rclone's list of them; what is in the cloud stays.
+    Delete(&'a str),
     StopOAuth,
     Mount(&'a str, char, bool),
     Unmount(char),
@@ -621,6 +623,7 @@ impl Request<'_> {
             Self::Providers => ("config/providers", json!({}), MAX_LIST),
             Self::Create(setup) => ("config/create", setup.body(None), MAX_REPLY),
             Self::Continue(setup, state, result) => ("config/update", setup.body(Some((state, result))), MAX_REPLY),
+            Self::Delete(name) => ("config/delete", json!({"name": name}), MAX_REPLY),
             Self::StopOAuth => ("config/oauthstop", json!({}), MAX_REPLY),
             Self::Mount(name, letter, read_only) => ("mount/mount", json!({
                 "fs": format!("{name}:"), "mountPoint": format!("{letter}:"),

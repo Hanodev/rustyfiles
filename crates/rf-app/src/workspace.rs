@@ -10811,7 +10811,17 @@ impl Workspace {
                     name.clone()
                 };
                 let icon_px = if rail || from_rail { place_icon.max(RAIL_ICON) } else { place_icon };
+                let menu_name = (i < names.len()).then(|| name.clone());
                 let account = row().when(from_rail, |d| d.pl(px(rail_peek_icon_pad(explorer, icon_px, crate::settings::text_rem()))))
+                        .when_some(menu_name, |d, name| d.on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                            use crate::fluent_menu::{Item, Menu, MenuIcon};
+                            cx.stop_propagation();
+                            let name = name.clone();
+                            let remove = Item::action(crate::hyperdrive::account::remove_label(), MenuIcon::Lucide(L::Trash), move |window, cx| {
+                                crate::hyperdrive::account::remove(name.clone(), window, cx);
+                            });
+                            crate::fluent_menu::show(Menu { quick: Vec::new(), items: vec![remove] }, window.mouse_position(), window, cx);
+                        }))
                         .id(("sb-hyperdrive", i)).role(Role::ListItem).aria_label(name.clone())
                         .when(root.is_none(), |d| d.opacity(0.5))
                         .when(active.as_ref().is_some_and(|a| a.remote() == name), |d| d.bg(p.selection))
