@@ -11281,6 +11281,11 @@ impl FolderView {
             return None;
         }
         let (start, share) = bar_thumb(self.h_off.clamp(0., most), most, shown);
+        // (an offset of its own keeps its side right to left: the bar goes under the columns, left of the names, and starts at its right)
+        let rtl = gpui::layout_rtl();
+        let start = if rtl { 1. - share - start } else { start };
+        let (before, after) = (10. + self.name_now(cx), 10. + self.gutter());
+        let (left, right) = if rtl { (10., before + self.gutter()) } else { (before, after) };
         let (track, grab) = (self.hbar_track.clone(), self.hbar_grab.clone());
         let probe = canvas(
             {
@@ -11312,8 +11317,8 @@ impl FolderView {
             div()
                 .id("list-sideways-bar")
                 .absolute()
-                .left(px(10. + self.name_now(cx)))
-                .right(px(10. + self.gutter()))
+                .left(px(left))
+                .right(px(right))
                 .bottom_0()
                 .h(px(BAR_H))
                 .occlude()
@@ -11343,6 +11348,8 @@ impl FolderView {
     fn slide_sideways_bar(&mut self, left: f32, track: f32, cx: &mut Context<Self>) {
         let (used, shown) = self.sideways_room(cx);
         let most = (used - shown).max(0.);
+        // (right to left the columns begin at the track's right end)
+        let left = if gpui::layout_rtl() { track * (1. - crate::workspace::sidebar_tree::bar_thumb(0., most, shown).1) - left } else { left };
         let to = crate::workspace::sidebar_tree::bar_slide(left, track, most, shown);
         self.scroll_sideways_to(to, cx);
     }
@@ -11475,8 +11482,12 @@ impl FolderView {
         };
         h_flex()
             .h(px(if cx.global::<crate::settings::Settings>().windows_file_explorer_theme { 32. } else { 30. }))
-            .pl(px(10.))
-            .pr(px(10. + self.gutter()))
+            // (the scrollbar and the room kept for it are at the right whichever way the window reads, and a padding turns round with
+            // the layout: the titles stood 20 px beside their columns right to left, issue 5608)
+            .map(|d| match gpui::layout_rtl() {
+                true => d.pl(px(10. + self.gutter())).pr(px(10.)),
+                false => d.pl(px(10.)).pr(px(10. + self.gutter())),
+            })
             .overflow_hidden()
             .text_xs()
             .border_b_1()
@@ -12403,7 +12414,10 @@ impl FolderView {
                         this.hover_row(vi, *on, cx);
                     }
                 }));
-            out.push(row.into_any_element());
+            // The list puts an item narrower than itself at its left, whichever way the window reads: right to left such a row stood
+            // away from its column titles, by the room left over (issue 5608). In a box as wide as the list it stands where they do.
+            let row = if name_w.is_some() && gpui::layout_rtl() { div().w_full().flex().child(row).into_any_element() } else { row.into_any_element() };
+            out.push(row);
         }
         self.props_after_rows(shown, prop_ctx.is_some() || show_duration, cx);
         out
