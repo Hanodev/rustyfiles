@@ -8583,9 +8583,9 @@ impl FolderView {
         // Ctrl+double-click on a folder opens a new tab through the middle-click path (discussion 3256); on a file it is the
         // ordinary double-click open. Computed before any &mut call, so the borrow of the entry stays before them.
         let folderish = self.path_of(ei).is_some_and(|p| self.entries[ei as usize].is_dir() || is_lnk(&p));
-        // (a computer of the Linux Network view has no path before it is connected)
+        // (a computer of the Linux Network view, or a share of one, has no path before it is connected)
         #[cfg(target_os = "linux")]
-        let folderish = folderish || self.shell_items.get(ei as usize).is_some_and(|c| network_place(std::slice::from_ref(c)).is_some());
+        let folderish = folderish || self.network_place_at(ei).is_some();
         match ctrl_double_action(self.ctrl_double_on(cx), ev.modifiers.control, double, self.picking, folderish) {
             CtrlDouble::NewTab => {
                 self.open_beside(vi, self.ctrl_double_to_other_pane(cx), ev.modifiers.shift, ev.position, cx);
@@ -10618,7 +10618,7 @@ impl FolderView {
             (false, false) => FolderEvent::OpenInBackgroundTab,
         };
         #[cfg(target_os = "linux")]
-        if let Some(uri) = self.shell_items.get(ei as usize).and_then(|c| network_place(std::slice::from_ref(c))) {
+        if let Some(uri) = self.network_place_at(ei) {
             cx.stop_propagation();
             cx.emit(FolderEvent::ConnectNetwork(uri, Some(tab)));
             return;
@@ -10690,6 +10690,26 @@ impl FolderView {
     }
 
     // ---------- opening ----------
+
+    /// Linux: the address of the item `ei` when it has to be connected before it opens: a computer of the Network view, or a
+    /// share in a server's list.
+    #[cfg(target_os = "linux")]
+    fn network_place_at(&self, ei: u32) -> Option<String> {
+        if let Some(root) = self.location().path().and_then(rf_win::network::server_root) {
+            let e = self.entries.get(ei as usize).filter(|e| e.is_dir())?;
+            return rf_win::gvfs::share_uri(&root, &e.name);
+        }
+        self.shell_items.get(ei as usize).and_then(|c| network_place(std::slice::from_ref(c)))
+    }
+
+    /// Linux: [`Self::network_place_at`] of the selection, when it is one item (one password prompt at a time).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn selected_network_place(&self) -> Option<String> {
+        match self.acted_on()[..] {
+            [ei] => self.network_place_at(ei),
+            _ => None,
+        }
+    }
 
     /// Shell folders (phones…): opens what only the shell can open. Returns false for items
     /// that are real files or folders (they go the ordinary way through `path_of`).
@@ -16151,7 +16171,7 @@ impl Render for FolderView {
             }))
             .on_action(cx.listener(|this, _: &OpenInNewWindow, _, cx| {
                 #[cfg(target_os = "linux")]
-                if let Some(uri) = network_place(&this.selection_shell()) {
+                if let Some(uri) = this.selected_network_place() {
                     cx.emit(FolderEvent::ConnectNetwork(uri, Some(FolderEvent::OpenInNewWindow)));
                     return;
                 }
@@ -16171,7 +16191,7 @@ impl Render for FolderView {
                     return;
                 }
                 #[cfg(target_os = "linux")]
-                if let Some(uri) = network_place(&this.selection_shell()) {
+                if let Some(uri) = this.selected_network_place() {
                     cx.emit(FolderEvent::ConnectNetwork(uri, Some(FolderEvent::OpenInNewTab)));
                     return;
                 }

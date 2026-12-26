@@ -3455,7 +3455,7 @@ impl FolderView {
             menu.quick.push(Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))));
             // a computer of the Linux Network view: the rows a folder has for opening elsewhere (no shell adds them there)
             #[cfg(target_os = "linux")]
-            if let Some(uri) = crate::folder_view::network_place(&self.selection_shell()) {
+            if let Some(uri) = self.selected_network_place() {
                 let mp = cx.global::<crate::settings::Settings>().menu.clone();
                 let open = |event: fn(Location) -> FolderEvent| {
                     let uri = uri.clone();
