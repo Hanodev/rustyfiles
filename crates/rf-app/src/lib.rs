@@ -2124,6 +2124,9 @@ pub fn main() {
     // (issue 590: files another program makes in %TEMP% for a drag and takes away after it are kept at the drop)
     gpui_platform_windows::dnd_hint::set_drop_keeper(rf_win::vfiles::keep_dropped);
     // (what draws the first window, the card or the CPU: asked before the window layer makes its devices)
+    // the app's window keeps its active look under Windows' own menus, as under ours
+    #[cfg(windows)]
+    rf_win::ctxmenu::on_active_look(|on| gpui_platform_windows::KEEP_ACTIVE_LOOK.store(on, std::sync::atomic::Ordering::Relaxed));
     gpui_platform_windows::hybrid::set_mode(settings::start_renderer_mode(dock));
     // (the first window on the CPU renderer or on the card: what this machine was like the last time, see `fast_start`)
     fast_start::before_app(!dock && !bar_preview && pick.is_none() && !quick_search && !snip_only && !no_window && !open_look_settings);
