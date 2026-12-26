@@ -10837,10 +10837,9 @@ impl FolderView {
             .detach();
             return;
         }
-        let Some(path) = self.path_of(ei) else { return };
-        let e = &self.entries[ei as usize];
+        // (before `path_of`, which has no path for a share of a server: nothing opened)
         #[cfg(target_os = "linux")]
-        if e.is_dir()
+        if let Some(e) = self.entries.get(ei as usize).filter(|e| e.is_dir())
             && let Some(root) = self.location().path().and_then(rf_win::network::server_root)
         {
             let Some(uri) = rf_win::gvfs::share_uri(&root, &e.name) else { return };
@@ -10848,6 +10847,8 @@ impl FolderView {
             cx.emit(FolderEvent::ConnectNetwork(uri, new_tab.then_some(FolderEvent::OpenInNewTab)));
             return;
         }
+        let Some(path) = self.path_of(ei) else { return };
+        let e = &self.entries[ei as usize];
         // a later part of a split archive opens the whole archive, from its first part when that is listed here too
         let first = crate::archive_view::first_part(&path)
             .filter(|f| f.file_name().and_then(|n| n.to_str()).is_some_and(|n| self.entries.iter().any(|x| *x.name == *n)));
