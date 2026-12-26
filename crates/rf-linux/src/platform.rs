@@ -5781,11 +5781,15 @@ pub mod thumbs {
     }
     pub fn has_own_picture(_name: &str) -> bool { false }
     pub fn folder_has_own_icon(_attrs: u32) -> bool { false }
-    pub fn has_unique_icon(_ext: &str) -> bool { false }
+    /// A `.desktop` file names its own icon (issue 6335); every other type has one icon for all its files, the app's own.
+    pub fn has_unique_icon(ext: &str) -> bool { crate::desktop_icon::is_desktop_file(ext) }
     pub fn picture_only(path: &Path, size: u32) -> Option<Bgra> { crate::thumbnails::thumbnail(path, size) }
     pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
         // (a file type's icon is the app's own on Linux, from its icon set: only a file's own picture is made here)
         if kind == Kind::Icon {
+            if path.extension().and_then(|e| e.to_str()).is_some_and(crate::desktop_icon::is_desktop_file) {
+                return crate::desktop_icon::icon(path, size).ok_or_else(|| anyhow::anyhow!("no icon named, or none found"));
+            }
             anyhow::bail!("no file icons from the system on Linux");
         }
         crate::thumbnails::thumbnail(path, size).ok_or_else(|| anyhow::anyhow!("no thumbnail"))
