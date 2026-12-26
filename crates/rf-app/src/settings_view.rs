@@ -9678,7 +9678,7 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             Some(if crate::installer::is_beta(env!("CARGO_PKG_VERSION")) && s.beta_updates == crate::settings::UpdateChannel::Stable {
                 t!("Bu kopya bir test sürümüdür: kanal Kararlı olsa da kendi kanalının sonraki sürümlerini alır, kararlı sürüm çıkınca ona geçer.")
             } else {
-                t!("Kararlı yalnızca yayınlanan sürümleri alır, Canary betaları da, Nightly günlük yapıları da (bozulabilirler). Kararlı'ya dönünce bu sürüm, bir sonraki kararlı sürüm çıkana kadar kalır.")
+                t!("Kararlı yalnızca yayınlanan sürümleri alır, Canary betaları da, Nightly günlük yapıları da (bozulabilirler). Kararlı'ya dönünce, bir sonraki kararlı sürüm çıkana kadar şimdiki kanalın güncellemeleri gelmeye devam eder.")
             }),
             update_channel_control(p, &s),
         ),
