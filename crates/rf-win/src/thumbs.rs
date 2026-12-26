@@ -1535,7 +1535,6 @@ impl ThumbPool {
 
 #[cfg(test)]
 mod tests {
-    /// A size that wraps in 32 bits is refused, not read into a buffer of what is left of it.
     /// Issue 4116: a folder's preview can be made anew when the copy Windows keeps is no preview.
     #[test]
     fn a_folders_preview_can_be_made_anew() {
@@ -1551,6 +1550,7 @@ mod tests {
         assert!(made.is_some_and(|b| super::is_folder_preview(&b)));
     }
 
+    /// A size that wraps in 32 bits is refused, not read into a buffer of what is left of it.
     #[test]
     fn a_picture_too_big_for_its_size_to_be_counted_is_refused() {
         assert_eq!(super::bgra_bytes(256, 256), Some(262_144));
