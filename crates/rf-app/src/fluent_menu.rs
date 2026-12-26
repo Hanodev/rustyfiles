@@ -292,6 +292,8 @@ const EDGE: f32 = 8.;
 const HOVER_DELAY: Duration = Duration::from_millis(220);
 
 pub struct MenuView {
+    /// HyperSearch opens its result actions with Right, so Left takes the user back to the list.
+    pub(crate) back_on_left: bool,
     quick: Vec<Quick>,
     root: Rc<Vec<Item>>,
     /// Bumped by `set_root` (the root popup must be rebuilt).
@@ -403,13 +405,31 @@ pub fn show_context_original_icons(menu: Menu, pos: Point<Pixels>, window: &mut 
     show_ex(menu, pos, None, explorer_context, true, None, 0., false, window, cx)
 }
 
-/// Desktop menus match the Dock's glass in Automatic mode, even when their own window has no glass.
+/// Desktop menus match the Dock's popups in Automatic mode: glass even when their own window has none, and no glass while the Dock
+/// has none.
+#[cfg(windows)]
+pub fn show_on_desktop(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
+    use crate::dock::look;
+    let glass = desktop_glass(crate::settings::glass_available(), look::plain(), look::popup_no_glass());
+    show_ex(menu, pos, Some(glass), false, false, None, 0., false, window, cx)
+}
+
+/// Whether the desktop's menus ask for glass. A plain Dock ("Solid background", Performance mode) starts none for its popups, and a
+/// menu that starts it anyway is see-through until the glass is there.
+#[cfg(windows)]
+fn desktop_glass(available: bool, plain: bool, popup_no_glass: bool) -> bool {
+    available && !plain && !popup_no_glass
+}
+
+/// A menu of the Alt+Tab switcher: on glass in Automatic mode, even when its own window has no glass.
+#[cfg(windows)]
 pub fn show_on_glass(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     show_ex(menu, pos, Some(crate::settings::glass_available()), false, false, None, 0., false, window, cx)
 }
 
 /// [`show_on_glass`] without taking the foreground: while Alt is held, the hooked switcher
 /// never activates, so a focused menu would steal the foreground from whatever is behind it.
+#[cfg(windows)]
 pub fn show_on_glass_passive(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     show_ex(menu, pos, Some(crate::settings::glass_available()), false, false, None, 0., true, window, cx)
 }
@@ -442,6 +462,7 @@ fn show_ex(
     let main = window.window_handle();
     let menu = if cx.global::<crate::settings::Settings>().menu.quick_as_rows { quick_into_rows(menu) } else { menu };
     let view = cx.new(|cx| MenuView {
+        back_on_left: false,
         quick: menu.quick,
         // (rows the settings turn off leave their separators behind: two in a row, or one at an end, issue 4351)
         root: Rc::new(without_stray_separators(menu.items)),
@@ -533,6 +554,16 @@ pub fn on_dismiss_for(window: WindowId, f: impl FnOnce(&mut App) + 'static, cx: 
     if let Some(h) = host(cx).filter(|h| h.main.window_id() == window) {
         *h.on_dismiss.borrow_mut() = Some(Box::new(f));
     }
+}
+
+/// Puts the keyboard's highlight on row `ix` of the menu's first level (the drive list of Alt+F1 opens on the pane's own drive).
+pub fn highlight(view: &Entity<MenuView>, ix: usize, cx: &mut App) {
+    view.update(cx, |m, cx| {
+        if ix < m.root.len() {
+            m.hl = Some((0, ix));
+            cx.notify();
+        }
+    });
 }
 
 /// The open in-window menu, if it belongs to `window` (the workspace paints it as its top layer).
@@ -835,7 +866,9 @@ fn sync_popups(view: &Entity<MenuView>, cx: &mut App) -> bool {
     // menu never takes it, so its first level opens unfocused like a submenu), then drop
     // the stale ones
     for (lv, key) in wanted.iter().enumerate().skip(keep) {
-        match open_level(view.clone(), lv, key.bounds, lv == 0 && !passive, dark, display, surface, passive, cx) {
+        // a level that only changed its size or place (rows that came late) takes its old window's spot without a fade
+        let replaces = lv < have.len() && have[lv].1.root_gen == key.root_gen && have[lv].1.path == key.path;
+        match open_level(view.clone(), lv, key.bounds, lv == 0 && !passive, replaces, dark, display, surface, passive, cx) {
             Some(h) => wins.push((h, key.clone())),
             None if lv == 0 => return false,
             None => break,
@@ -861,6 +894,7 @@ fn open_level(
     level: usize,
     bounds: Bounds<Pixels>,
     focus: bool,
+    replaces: bool,
     dark: bool,
     display: Option<DisplayId>,
     surface: Popup,
@@ -892,6 +926,11 @@ fn open_level(
     };
     let r = cx.open_window_sync(opts, move |w, cx| {
         let hwnd = theme::style_popup(w, cx, dark, liquid);
+        // DWM faded the new window in over the list although its menu was already on the screen: the menu flickered when the
+        // shell's rows came after it had opened (issue 5499).
+        if replaces {
+            rf_win::window::set_no_transitions(hwnd);
+        }
         if surface == Popup::Card && os_corners {
             rf_win::window::set_rounded_no_border(hwnd);
         }
@@ -1148,6 +1187,14 @@ fn menu_y(ay: f32, bottom: f32, py: f32, h: f32) -> f32 {
 /// could scroll. One of ours is never less than one of the device's, so a level that fits its window never scrolls.
 const FIT_SLACK: f32 = 1.0;
 
+/// Where a submenu `width` wide starts, for a parent menu that starts at `parent`: beside it in the reading direction (`rtl`: at its
+/// left), or on the other side when it would pass the edge of the area from `left` to `right`. Pure.
+fn submenu_x(parent: f32, width: f32, left: f32, right: f32, rtl: bool) -> f32 {
+    let (after, before) = (parent + width - 2., parent - width + 2.);
+    let x = if rtl && before >= left + EDGE || after + width > right - EDGE { before } else { after };
+    x.max(left + EDGE)
+}
+
 /// Whether a level `full` high has to scroll inside an area `cap` high (none: the level is laid out at its own height). Pure.
 ///
 /// `fitted`: what the layout found when it gave the level its place: `Some(true)` when the level's whole height fitted the screen's
@@ -1399,7 +1446,13 @@ impl MenuView {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let key = ev.keystroke.key.as_str();
+        // Right goes into a submenu and Left out of it; the other way round where submenus open to the left. (The quick search's menu
+        // has none: there Right opens the menu and Left closes it.)
+        let key = match ev.keystroke.key.as_str() {
+            "left" if gpui::layout_rtl() && !self.back_on_left => "right",
+            "right" if gpui::layout_rtl() && !self.back_on_left => "left",
+            key => key,
+        };
         match key {
             "escape" => close(window, cx),
             "down" | "up" => {
@@ -1428,6 +1481,8 @@ impl MenuView {
                     self.open.truncate(lv - 1);
                     self.hl = Some((lv - 1, parent));
                     cx.notify();
+                } else if self.back_on_left {
+                    close(window, cx);
                 }
             }
             // Shift+Enter: the row's side button, or a pair row's left half (the keyboard's way to them: a mouse clicks them)
@@ -1511,7 +1566,7 @@ impl MenuView {
                     .tooltip(move |_, cx| menu_tooltip(tip.clone(), cx))
                     .text_color(if q.enabled { p.text } else { p.text_tertiary })
                     .when(q.enabled, |d| {
-                        d.hover(|s| s.bg(p.hover))
+                        d.hover(|s| s.bg(p.menu_hover_fill()).text_color(p.menu_hover_ink()))
                             .active(|s| s.bg(p.pressed))
                             .on_click(cx.listener(move |_, _, window, cx| run_in_main(run.clone(), window, cx)))
                     })
@@ -1576,6 +1631,10 @@ impl MenuView {
     fn render_row(&self, level: usize, ix: usize, item: &Item, column: bool, side_col: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let highlighted = self.hl == Some((level, ix)) || self.open.get(level) == Some(&ix);
         let m = liquid::metrics(self.surface.glass());
+        // (a row that cannot be chosen is drawn with the dimmed colour, highlighted or not)
+        let mut lit = *p;
+        lit.text = p.menu_hover_ink();
+        let ink = if highlighted { &lit } else { p };
         match item {
             // (no row shrinks: in a level that scrolls, the list squeezed its rows to fit instead, and a submenu then opened beside
             // where its row would have been; issue 175)
@@ -1599,7 +1658,7 @@ impl MenuView {
                         enabled,
                         liquid::tick_slot(column, *checked),
                         side,
-                        p,
+                        ink,
                         self.windows_icons,
                         self.original_icons,
                         cx,
@@ -1613,7 +1672,7 @@ impl MenuView {
                         enabled,
                         liquid::TickSlot::None,
                         side,
-                        p,
+                        ink,
                         self.windows_icons,
                         self.original_icons,
                         cx,
@@ -1624,7 +1683,7 @@ impl MenuView {
                     .h(px(m.row_h))
                     .flex_shrink_0()
                     // (the liquid highlight is the capsule behind the rows, not a fill of the row)
-                    .when(!self.surface.glass(), |d| d.rounded(px(4.)).when(highlighted && enabled, |d| d.bg(p.hover)).when(enabled, |d| d.active(|s| s.bg(p.pressed))))
+                    .when(!self.surface.glass(), |d| d.rounded(px(4.)).when(highlighted && enabled, |d| d.bg(p.menu_hover_fill())).when(enabled, |d| d.active(|s| s.bg(p.pressed))))
                     .on_hover(cx.listener(move |m, on: &bool, _, cx| {
                         if *on {
                             m.hover_row(level, ix, false, cx)
@@ -1646,7 +1705,7 @@ impl MenuView {
                         .map(|d| if crate::settings::compact_menus() { d.gap_2() } else { d.gap_3() })
                         .items_center()
                         .rounded(px(if self.surface.glass() { m.hl_h / 2.0 } else { 4.0 }))
-                        .hover(|d| d.bg(p.hover))
+                        .hover(|d| d.bg(p.menu_hover_fill()).text_color(p.menu_hover_ink()))
                         .active(|d| d.bg(p.pressed))
                         .map(|d| if crate::settings::compact_menus() { d.text_size(compact_text()) } else { d.text_sm() })
                         .text_color(p.text)
@@ -1686,7 +1745,7 @@ impl MenuView {
                 .id(("mr", level * 1000 + ix))
                 .h(px(m.row_h))
                 .flex_shrink_0()
-                .when(!self.surface.glass(), |d| d.rounded(px(4.)).when(highlighted, |d| d.bg(p.hover)))
+                .when(!self.surface.glass(), |d| d.rounded(px(4.)).when(highlighted, |d| d.bg(p.menu_hover_fill())))
                 .on_hover(cx.listener(move |m, on: &bool, _, cx| {
                     if *on {
                         m.hover_row(level, ix, true, cx)
@@ -1701,7 +1760,7 @@ impl MenuView {
                     true,
                     liquid::tick_slot(column, false),
                     side_col.then_some(None),
-                    p,
+                    ink,
                     self.windows_icons,
                     self.original_icons,
                     cx,
@@ -1886,6 +1945,8 @@ fn menu_tooltip(tip: SharedString, cx: &mut App) -> AnyView {
 }
 
 fn lucide_menu_icon(icon: L, explorer_context: bool, original_icons: bool, tint: Option<Hsla>) -> AnyElement {
+    #[cfg(not(windows))]
+    let _ = explorer_context;
     #[cfg(target_os = "windows")]
     if explorer_context && !original_icons {
         if let Some(glyph) = crate::icons::windows_theme_icon_glyph(icon) {
@@ -1958,11 +2019,7 @@ impl MenuView {
                     // (a parent that scrolls: where the row is now; the offset is 0 or below)
                     let scrolled = f32::from(self.scroll_of(lv - 1).offset().y);
                     let row_y = py0 + m.pad_y + if parent_quick { quick_h(&m) } else { 0. } + parent[..ix].iter().map(|i| i.height(&m)).sum::<f32>() + scrolled;
-                    let mut x = px0 + self.width() - 2.;
-                    if x + self.width() > right - EDGE {
-                        x = px0 - self.width() + 2.;
-                    }
-                    x = x.max(ax + EDGE);
+                    let x = submenu_x(px0, self.width(), ax, right, gpui::layout_rtl());
                     let mut y = row_y - m.pad_y;
                     if y + h > bottom - EDGE {
                         y = (bottom - EDGE - h).max(ay + EDGE);
@@ -2008,7 +2065,7 @@ impl MenuView {
         if self.surface.glass() {
             // one capsule behind the rows (the list's first child), gliding from row to row
             if let Some(top) = self.capsule_top(lv, items, &m) {
-                list = list.child(liquid::highlight_capsule(top, &m, p.dark));
+                list = list.child(liquid::highlight_capsule(top, &m, p.dark, p.menu_hover_bg));
             }
         }
         for (ix, item) in items.iter().enumerate() {
@@ -2038,13 +2095,14 @@ impl Render for MenuView {
     /// The in-window fallback (popup mode renders through `LevelView`s instead).
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
-        let vp = window.viewport_size();
-        let area = Bounds::new(point(px(0.), px(0.)), vp);
+        // (not the whole surface: on Wayland the window's shadow is part of it, and a menu at the bottom edge lost its last row
+        // there. The panels are children of the content, so its corner is taken off their places.)
+        let area = rf_ui::root::content_bounds(window);
         let levels = self.levels();
         let rects = self.layout(area, self.pos);
         let mut panels: Vec<AnyElement> = Vec::new();
         for (lv, (items, r)) in levels.iter().zip(&rects).enumerate() {
-            let (x, y) = (f32::from(r.origin.x), f32::from(r.origin.y));
+            let (x, y) = (f32::from(r.origin.x - area.origin.x), f32::from(r.origin.y - area.origin.y));
             let content = self.render_level(lv, items, &p, Some(f32::from(r.size.height)), cx);
             panels.push(
                 Popup::Card.panel(div(), p.border)
@@ -2146,6 +2204,18 @@ fn mnemonic_match(items: &[Item], current_hl: Option<usize>, ch: char) -> Mnemon
 #[cfg(test)]
 mod tests {
     use super::{AfterClose, Capsule, Item, Menu, MenuIcon, Quick, quick_into_rows, split_tip, MnemonicMatch, after_close, capsule_target, expand_sides, level_height, level_scrolls, menu_put_away, mnemonic_candidates, mnemonic_match, popup_height, should_reactivate_menu_owner, without_stray_separators};
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_menus_have_glass_only_while_the_dock_popups_do() {
+        use super::desktop_glass;
+        use rf_ui::look::{Material::Automatic, Popup};
+        let surface = |plain, popup_no_glass| Automatic.resolve(desktop_glass(true, plain, popup_no_glass), false, true, true);
+        assert_eq!(surface(false, false), Popup::Glass);
+        assert_eq!(surface(true, false), Popup::Acrylic, "a plain Dock");
+        assert_eq!(surface(false, true), Popup::Acrylic, "a Dock that follows a theme without glass");
+        assert!(!desktop_glass(false, false, false));
+    }
 
     /// Issue 1400: with the side buttons shown as rows, "Copy in quotation marks (Ctrl+Alt+C)" was the row's name; the shortcut
     /// belongs in the row's shortcut column, as the row above it has its own.
@@ -2374,6 +2444,19 @@ mod tests {
         assert_eq!(menu_y(ay, bottom, 1200., 300.), 772., "the pointer below the area: the bottom edge, above it");
         // a menu at a display that does not start at the screen's top (a monitor above the main one)
         assert_eq!(menu_y(-1200., -120., -1190., 600.), -1190., "the pointer's own display is the area");
+    }
+
+    /// A submenu opens beside its parent in the reading direction, and on the other side when there is no room.
+    #[test]
+    fn a_submenu_opens_in_the_reading_direction_where_it_fits() {
+        use super::submenu_x;
+        assert_eq!(submenu_x(500., 300., 0., 1920., false), 798.);
+        assert_eq!(submenu_x(1500., 300., 0., 1920., false), 1202., "no room at the right");
+        assert_eq!(submenu_x(500., 300., 0., 1920., true), 202.);
+        assert_eq!(submenu_x(100., 300., 0., 1920., true), 398., "no room at the left");
+        assert_eq!(submenu_x(2020., 300., 1920., 3840., true), 2318., "the left edge is the display's own");
+        assert_eq!(submenu_x(100., 300., 0., 500., true), 8., "room on neither side: from the left edge");
+        assert_eq!(submenu_x(100., 300., 0., 500., false), 8.);
     }
 
     #[test]
