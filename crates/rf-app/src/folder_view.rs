@@ -8594,7 +8594,9 @@ impl FolderView {
                 on_release = Release::SelectOnly;
             }
         }
-        let band = row_press_band(self.view_mode, on_name || on_icon || on_text, was_selected, cx.global::<crate::settings::Settings>().row_selection_box, plain);
+        let s = cx.global::<crate::settings::Settings>();
+        let from_rows = boxes_from_rows(self.view_mode, s.row_selection_box, s.details_box_in_columns);
+        let band = row_press_band(self.view_mode, on_name || on_icon || on_text, was_selected, from_rows, plain);
         self.drag_origin = Some(RowPress { origin: ev.position, item: ei, open_on_release: plain && single && !second, on_release, band });
         // Explorer: a click on the name of the item that was already the only one selected
         // renames it, once the double-click time passes without a second click or a drag
@@ -15039,6 +15041,13 @@ fn empty_space_starts_box(mode: ViewMode, in_row: bool, only_in_columns: bool) -
     !only_in_columns || in_row || mode != ViewMode::Details
 }
 
+/// Whether a press on a row's empty space may start a selection box (`row_selection_box`). WHY also with `only_in_columns` in Details:
+/// the rows are then the only place left for one, and with both settings against it no box could be drawn at all (a report on
+/// Discord, 2026-12-26).
+fn boxes_from_rows(mode: ViewMode, row_selection_box: bool, only_in_columns: bool) -> bool {
+    row_selection_box || (only_in_columns && mode == ViewMode::Details)
+}
+
 /// Where a selection box reaches for a pointer at `pos`: the point itself inside the list's `area` (left, top, right, bottom), the
 /// nearest point of the area beyond it; and how far the pointer is past the top (negative) or the bottom (positive) edge.
 fn marquee_reach(pos: (f32, f32), area: (f32, f32, f32, f32)) -> ((f32, f32), f32) {
@@ -16684,6 +16693,9 @@ mod row_press_tests {
     fn a_box_starts_outside_the_columns_unless_the_setting_keeps_it_in() {
         use super::empty_space_starts_box;
         assert!(!crate::settings::Settings::default().details_box_in_columns, "off by default");
+        assert!(super::boxes_from_rows(ViewMode::Details, false, true), "a box can still start somewhere");
+        assert!(!super::boxes_from_rows(ViewMode::Details, false, false) && !super::boxes_from_rows(ViewMode::Columns, false, true));
+        assert!(super::boxes_from_rows(ViewMode::Details, true, false));
         for in_row in [false, true] {
             assert!(empty_space_starts_box(ViewMode::Details, in_row, false), "off: from anywhere, as before");
         }

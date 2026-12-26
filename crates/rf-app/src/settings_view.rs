@@ -6700,7 +6700,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         p,
         L::ListChecks,
         t!("Ayrıntılar'da seçim kutusu yalnızca sütunların içinden başlasın"),
-        Some(t!("Son sütunun sağındaki ve son satırın altındaki boş yerden sürüklemek seçim kutusu çizmez.")),
+        Some(t!("Son sütunun sağındaki ve son satırın altındaki boş yerden sürüklemek seçim kutusu çizmez; bir satırın boş yerinden sürüklemek çizer.")),
         sw("box-in-columns", p, s.details_box_in_columns, |s, v| s.details_box_in_columns = v),
     ));
     v.push(card(
