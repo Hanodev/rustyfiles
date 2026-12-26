@@ -223,6 +223,45 @@ pub fn password_gate(archive: &Path) -> Option<bool> {
     }
 }
 
+/// Reads a place inside an archive for a folder view; the error is a [`PASSWORD_MARK`] one where a password is to be asked for. Disk
+/// access.
+///
+/// With passwords not remembered (issue 6365) the one just typed is used for this one reading and then dropped. So a folder of an
+/// archive whose list is known is shown from the list, without asking again at every step.
+pub fn browse(archive: PathBuf, inner: PathBuf) -> Result<Vec<Entry>, String> {
+    let asks = |archive: &Path, wrong: bool| format!("{PASSWORD_MARK}{}{}", wrong as u8, archive.display());
+    let mut real = archive.clone();
+    let read = || {
+        if let Some(wrong) = browse_gate(&archive) {
+            return Err(asks(&archive, wrong));
+        }
+        // an archive inside the archive is read from its copy (issue 2973) and asks for its own password when it has one
+        let rest;
+        (real, rest) = resolved(archive.clone(), inner);
+        // (the outer archive's list is known, but taking the inner archive out of it needs the password again)
+        if real == archive && needs_password_kept(&archive) && options(&archive).password.is_none() && nested_place(&archive, &rest) {
+            return Err(asks(&archive, false));
+        }
+        if let Some(wrong) = browse_gate(&real) {
+            return Err(asks(&real, wrong));
+        }
+        list_inside(&real, &rest).map_err(|e| match password_problem(&e) {
+            Some(wrong) => asks(&real, wrong),
+            None => format!("{e:#}"),
+        })
+    };
+    let r = read();
+    forget_if_not_remembered(&archive);
+    forget_if_not_remembered(&real);
+    r
+}
+
+/// [`password_gate`] for showing a folder: with passwords not remembered, an archive whose list is known needs none.
+pub fn browse_gate(archive: &Path) -> Option<bool> {
+    let known = || LISTINGS.lock().unwrap().as_ref().and_then(|c| c.get(archive)).is_some_and(|(t, _)| *t == mtime_ms(archive));
+    if !remember_passwords() && known() { None } else { password_gate(archive) }
+}
+
 /// [`rf_archive::needs_password`] kept by the archive's date, as its listing is: every click inside the archive asks it.
 fn needs_password_kept(archive: &Path) -> bool {
     let m = mtime_ms(archive);
@@ -482,6 +521,15 @@ pub fn delete_inside(cx: &mut gpui::App, archive: PathBuf, inners: Vec<String>) 
 
 /// Asks for an archive's password; `then` runs once one was entered.
 pub fn ask_password(archive: PathBuf, wrong: bool, window: &mut gpui::Window, cx: &mut gpui::App, then: impl Fn(&mut gpui::App) + 'static) {
+    let kept = archive.clone();
+    ask_secret(archive, wrong, window, cx, move |pw, cx| {
+        set_password(&kept, Some(pw));
+        then(cx);
+    });
+}
+
+/// [`ask_password`] that hands the password to `got` and keeps nothing.
+pub fn ask_secret(archive: PathBuf, wrong: bool, window: &mut gpui::Window, cx: &mut gpui::App, got: impl Fn(String, &mut gpui::App) + 'static) {
     use crate::prompt::{Button, Kind};
     let msg = if wrong { t!("Parola yanlış. Tekrar deneyin.") } else { t!("Bu arşiv parola ile korunuyor.") };
     let name = rf_core::history::display_name(&archive);
@@ -495,8 +543,7 @@ pub fn ask_password(archive: PathBuf, wrong: bool, window: &mut gpui::Window, cx
                 if pw.is_empty() {
                     return Err(t!("Parola boş olamaz").to_string());
                 }
-                set_password(&archive, Some(pw));
-                then(cx);
+                got(pw, cx);
                 Ok(())
             }),
             Button::cancel(),
@@ -580,7 +627,6 @@ fn listing(archive: &Path) -> anyhow::Result<Listing> {
         }
     }
     let opts = options(archive);
-    forget_if_not_remembered(archive);
     let l: Listing = Arc::new(rf_archive::list_with(archive, &opts)?);
     let mut g = LISTINGS.lock().unwrap();
     let c = g.get_or_insert_with(HashMap::new);
@@ -854,12 +900,77 @@ pub fn extract_items(paths: &[PathBuf], cancelled: &dyn Fn() -> bool, progress: 
     extract_items_max(paths, None, cancelled, progress)
 }
 
+/// What became of asking for an archive's password.
+pub enum Asked {
+    Password(Zeroizing<String>),
+    /// The question was closed, or the operation cancelled.
+    Closed,
+    /// There is no window to ask in.
+    NoWindow,
+}
+
+/// Asks for an archive's password (`true`: the last one was wrong) and waits for the answer, or for the operation to be cancelled.
+pub type AskPassword<'a> = &'a dyn Fn(&Path, bool, &dyn Fn() -> bool) -> Asked;
+
+/// [`extract_items`] for something the user asked for: a password that is needed is asked for, and the work goes on with it.
+///
+/// WHY (issue 6365): with passwords not remembered the one typed to look into the archive is gone once its list is read, and opening
+/// or copying anything out of it ended with "This archive is password protected".
+pub fn extract_items_asking(paths: &[PathBuf], ask: AskPassword, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(rf_archive::Progress)) -> anyhow::Result<Vec<PathBuf>> {
+    extract_items_with(paths, None, Some(ask), cancelled, progress)
+}
+
+/// The question of [`extract_items_asking`] for a worker thread: shown in a main window, waited for on the worker.
+pub fn password_asker(cx: &mut gpui::App) -> impl Fn(&Path, bool, &dyn Fn() -> bool) -> Asked + Send + 'static {
+    use futures::StreamExt as _;
+    use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<(PathBuf, bool, Sender<Asked>)>();
+    cx.spawn(async move |cx| {
+        while let Some((archive, wrong, reply)) = rx.next().await {
+            // (closing the question drops its buttons and `got` with them: the worker sees the reply's end)
+            let got = reply.clone();
+            let shown = cx.update(|cx| {
+                crate::status_center::ask_secret_in_front(cx, archive, wrong, move |pw, _| {
+                    let _ = got.send(Asked::Password(Zeroizing::new(pw)));
+                })
+            });
+            if !shown {
+                let _ = reply.send(Asked::NoWindow);
+            }
+        }
+    })
+    .detach();
+    move |archive: &Path, wrong: bool, cancelled: &dyn Fn() -> bool| {
+        let (reply, answer) = channel();
+        if tx.unbounded_send((archive.to_path_buf(), wrong, reply)).is_err() {
+            return Asked::NoWindow;
+        }
+        loop {
+            match answer.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(a) => return a,
+                Err(RecvTimeoutError::Timeout) if !cancelled() => {}
+                Err(_) => return Asked::Closed,
+            }
+        }
+    }
+}
+
 /// The most a copy made without the user asking for it (the preview pane, DirectLook following the selection) may write: a member
 /// whose stream is far bigger than its header says is stopped there (a private security report: such a copy could fill TEMP).
 const AUTO_COPY_MAX: u64 = PREVIEW_EXTRACT_RESTED_MAX + (64 << 20);
 
 /// [`extract_items`] with a limit on the bytes written (see `rf_archive::Options::max_bytes`).
 pub fn extract_items_max(paths: &[PathBuf], max_bytes: Option<u64>, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(rf_archive::Progress)) -> anyhow::Result<Vec<PathBuf>> {
+    extract_items_with(paths, max_bytes, None, cancelled, progress)
+}
+
+fn extract_items_with(
+    paths: &[PathBuf],
+    max_bytes: Option<u64>,
+    ask: Option<AskPassword>,
+    cancelled: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(rf_archive::Progress),
+) -> anyhow::Result<Vec<PathBuf>> {
     clean_temp();
     let mut out: Vec<PathBuf> = paths.to_vec();
     // archive → (indexes into `paths`, inner paths)
@@ -893,9 +1004,21 @@ pub fn extract_items_max(paths: &[PathBuf], max_bytes: Option<u64>, cancelled: &
         let mut opts = options(&archive);
         opts.only = inners.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
         opts.max_bytes = max_bytes;
-        if let Err(e) = rf_archive::extract_with(&archive, &dir, &opts, progress, cancelled) {
+        while let Err(e) = rf_archive::extract_with(&archive, &dir, &opts, progress, cancelled) {
             let _ = std::fs::remove_dir_all(&dir);
-            return Err(e);
+            let (Some(wrong), Some(ask)) = (password_problem(&e), ask) else { return Err(e) };
+            match ask(&archive, wrong, cancelled) {
+                Asked::Password(pw) => {
+                    // (a password that is not to be remembered is in this operation's options only)
+                    if remember_passwords() {
+                        set_password(&archive, Some(pw.to_string()));
+                    }
+                    opts.password.zeroize();
+                    opts.password = Some(pw.to_string());
+                }
+                Asked::Closed => return Err(rf_archive::Cancelled.into()),
+                Asked::NoWindow => return Err(e),
+            }
         }
         for (i, inner) in idx.into_iter().zip(inners) {
             let Some(p) = taken_out(&dir, &inner).filter(|p| p.exists()) else {
@@ -1010,10 +1133,11 @@ pub fn open_items(cx: &mut gpui::App, paths: Vec<PathBuf>) {
         return;
     }
     let title = format!("{} {}", t!("Arşivden açılıyor:"), names(&paths));
+    let ask = password_asker(cx);
     crate::status_center::start(cx, title, move |t| {
         let cancel = t.cancel.clone();
         let mut prog = crate::status_center::archive_progress_pub(&t);
-        let real = match extract_items(&paths, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
+        let real = match extract_items_asking(&paths, &ask, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
             Ok(r) => r,
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
             Err(e) => return Err(e),
@@ -1046,10 +1170,11 @@ pub fn with_real_items(cx: &mut gpui::App, paths: Vec<PathBuf>, action: impl FnO
         return;
     }
     let title = format!("{} {}", t!("Arşivden açılıyor:"), names(&paths));
+    let ask = password_asker(cx);
     crate::status_center::start(cx, title, move |t| {
         let cancel = t.cancel.clone();
         let mut prog = crate::status_center::archive_progress_pub(&t);
-        let real = match extract_items(&paths, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
+        let real = match extract_items_asking(&paths, &ask, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
             Ok(r) => r,
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
             Err(e) => return Err(e),
@@ -1123,18 +1248,26 @@ pub fn copy_items(cx: &mut gpui::App, paths: Vec<PathBuf>) {
     });
     let title = format!("{} {}", t!("Arşivden kopyalanıyor:"), names(&paths));
     let pending = Pending::begin();
+    let ask = password_asker(cx);
     crate::status_center::start(cx, title, move |t| {
         // (held until the files are on the clipboard, or the copy gave up)
         let _pending = pending;
         let seq = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(0);
         let cancel = t.cancel.clone();
         let mut prog = crate::status_center::archive_progress_pub(&t);
-        let real = match extract_items(&paths, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
+        let seq = std::cell::Cell::new(seq);
+        let ask = |archive: &Path, wrong: bool, cancelled: &dyn Fn() -> bool| {
+            let answer = ask(archive, wrong, cancelled);
+            // (the password itself may have been copied from a password manager: that is not the "something else" looked for below)
+            seq.set(rf_win::clipboard::sequence());
+            answer
+        };
+        let real = match extract_items_asking(&paths, &ask, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
             Ok(r) => r,
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
             Err(e) => return Err(e),
         };
-        if rf_win::clipboard::sequence() != seq {
+        if rf_win::clipboard::sequence() != seq.get() {
             // the user copied something else in the meantime: keep that
             return Ok(true);
         }
@@ -1810,6 +1943,55 @@ mod tests {
             assert_eq!(options(&second).password, None, "a wrong password is forgotten");
             let _ = std::fs::remove_dir_all(second.parent().unwrap());
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue 6365: with passwords not remembered, the folders of an archive once listed are shown without asking again, and what is
+    /// taken out of it asks for the password, until it is right, without keeping it.
+    #[test]
+    fn with_passwords_not_remembered_taking_items_out_asks_for_the_password() {
+        let _one = PASSWORD_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("rf-av-ask-pw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("sub").join("x.txt"), b"hello").unwrap();
+        let zip = base.join("locked.zip");
+        let opts = rf_archive::CompressOptions { password: Some("right".into()), ..Default::default() };
+        rf_archive::compress_with(&[base.join("sub")], &zip, rf_archive::Format::Zip, 5, &opts, &mut |_| {}, &|| false).unwrap();
+        let item = [zip.join("sub").join("x.txt")];
+        set_remember_passwords(false);
+
+        let asks = |r: Result<Vec<Entry>, String>| r.err().is_some_and(|e| e.starts_with(PASSWORD_MARK));
+        assert!(asks(browse(zip.clone(), PathBuf::new())));
+        set_password(&zip, Some("right".into()));
+        assert_eq!(browse(zip.clone(), PathBuf::new()).unwrap().len(), 1);
+        assert_eq!(options(&zip).password, None, "used for the reading and dropped");
+        assert_eq!(browse(zip.clone(), PathBuf::from("sub")).unwrap().len(), 1, "the list is known: no second question");
+
+        let asked = std::cell::RefCell::new(Vec::new());
+        let answer = |archive: &Path, wrong: bool, _: &dyn Fn() -> bool| {
+            assert_eq!(archive, zip);
+            asked.borrow_mut().push(wrong);
+            Asked::Password(Zeroizing::new(if wrong { "right" } else { "typo" }.to_string()))
+        };
+        let got = extract_items_asking(&item, &answer, &|| false, &mut |_| {}).unwrap();
+        assert_eq!(std::fs::read(&got[0]).unwrap(), b"hello");
+        assert_eq!(*asked.borrow(), [false, true]);
+        assert_eq!(options(&zip).password, None, "not kept");
+
+        // closing the question ends it like a cancel; with no window to ask in the reason is told
+        let e = extract_items_asking(&item, &|_, _, _| Asked::Closed, &|| false, &mut |_| {}).unwrap_err();
+        assert!(e.downcast_ref::<rf_archive::Cancelled>().is_some());
+        let e = extract_items_asking(&item, &|_, _, _| Asked::NoWindow, &|| false, &mut |_| {}).unwrap_err();
+        assert_eq!(password_problem(&e), Some(false));
+
+        // remembered: asked for once
+        set_remember_passwords(true);
+        asked.borrow_mut().clear();
+        extract_items_asking(&item, &answer, &|| false, &mut |_| {}).unwrap();
+        extract_items_asking(&item, &answer, &|| false, &mut |_| {}).unwrap();
+        assert_eq!(*asked.borrow(), [false, true]);
+        set_password(&zip, None);
         let _ = std::fs::remove_dir_all(&base);
     }
 
