@@ -495,6 +495,15 @@ impl Preview {
         cx.notify();
     }
 
+    /// Lets the temporary picture go. Dropping the `Arc` alone would leave it in the window's sprite atlas, one for every photo
+    /// passed on the way (see `ImageCache::release_evicted`, which waits for the end of the update for the same reason).
+    #[cfg(windows)]
+    fn free_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some(im) = self.draft.take() {
+            cx.defer(move |cx| cx.drop_image(im, None));
+        }
+    }
+
     /// The thumbnail to draw for `e`, with a short hold between files of one kind.
     fn thumb_or_hold(&mut self, dir: &Path, e: &Entry, size: u32, cx: &mut Context<Self>) -> Option<std::sync::Arc<RenderImage>> {
         // an item inside an archive: its extracted copy, once there
@@ -528,7 +537,7 @@ impl Preview {
                 #[cfg(windows)]
                 {
                     self.draft_task = None;
-                    self.draft = None;
+                    self.free_draft(cx);
                 }
                 self.trace.shown();
                 self.last_thumb = Some((im.clone(), hold_generation(dir, e)));
@@ -538,7 +547,7 @@ impl Preview {
             None if local_jpeg => {
                 let generation = hold_generation(dir, e);
                 if self.draft_task.as_ref().is_none_or(|(g, _)| *g != generation) {
-                    self.draft = None;
+                    self.free_draft(cx);
                     let path = dir.join(&*e.name);
                     let len = e.size;
                     let work = cx.background_spawn(async move { rf_win::dc_thumb::pane_draft(&path, len) });
@@ -549,12 +558,13 @@ impl Preview {
                             if crate::preview_trace::on() {
                                 crate::preview_trace::mark(&format!("JPEG draft ready after {:.1} ms", pv.changed_at.elapsed().as_secs_f64() * 1000.));
                             }
+                            pv.free_draft(cx);
                             pv.draft = Some(im);
                             cx.notify();
                         });
                         cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
                         let _ = this.update(cx, |pv, cx| {
-                            pv.draft = None;
+                            pv.free_draft(cx);
                             cx.notify();
                         });
                     })));
@@ -1415,7 +1425,7 @@ impl Preview {
         #[cfg(windows)]
         {
             self.draft_task = None;
-            self.draft = None;
+            self.free_draft(cx);
             // Dropping the timer on a new selection cancels the previous request.
             let repeat = self.changed_at.elapsed() < std::time::Duration::from_millis(100)
                 && matches!((&self.target, &target), (Some((old, _)), Some((path, e)))
