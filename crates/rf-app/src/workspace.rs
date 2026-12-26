@@ -37,6 +37,9 @@ mod device_preview;
 // commands typed into the address field (setting `address_commands`): what the Enter handler does with text that is not a place
 #[path = "address_cmd.rs"]
 mod address_cmd;
+// a tab dragged onto the edge of the folder splits the view (discussion 3230)
+#[path = "tab_split.rs"]
+mod tab_split;
 // the sidebar's folder groups under the pins (setting `sidebar_groups_on`): their headings, rows and New group button
 #[path = "sidebar_groups_view.rs"]
 mod sidebar_groups_view;
@@ -1047,6 +1050,8 @@ pub struct Workspace {
     tab_widths: Vec<f32>,
     /// True while a tab dragged from another RustyFiles window is hovering over this window's body.
     ext_tab_drag_over: bool,
+    /// The split a tab dragged over the folder's edge would make (discussion 3230).
+    tab_split: Option<tab_split::TabSplit>,
     tab_strip_w: f32,
     /// Tab being opened with an animation: (its view, a serial so each opening animates anew).
     tab_anim: Option<(Entity<FolderView>, u64)>,
@@ -3573,6 +3578,7 @@ impl Workspace {
             tabs_vertical: false,
             tab_widths: Vec::new(),
             ext_tab_drag_over: false,
+            tab_split: None,
             tab_strip_w: 0.,
             tab_anim: None,
             tab_anim_serial: 0,
@@ -14716,14 +14722,20 @@ impl Render for Workspace {
             .min_w_0()
             .h_full()
             .relative()
-            // Drop a tab here: it moves into a new window (or merges into this window when dragged from another one).
+            // Drop a tab here: it moves into a new window (or merges into this window when dragged from another one). On an edge it
+            // splits the view instead (discussion 3230).
             .when(self.ext_tab_drag_over, |d| d.bg(p.selection))
             .drag_over::<TabDrag>(move |s, _, _, _| s.bg(p.selection))
+            .on_drag_move::<TabDrag>(cx.listener(|this, ev: &DragMoveEvent<TabDrag>, _, cx| this.tab_split_over(ev, cx)))
             .on_drop(cx.listener(|this, d: &TabDrag, window, cx| {
                 hide_tab_drag_popup(cx);
-                this.detach_tab(d.ix, window, cx)
+                match this.tab_split.take() {
+                    Some(to) => this.split_with_tab(d.ix, to, window, cx),
+                    None => this.detach_tab(d.ix, window, cx),
+                }
             }))
-            .child(content);
+            .child(content)
+            .children(self.render_tab_split(&p, cx));
         let main_row: AnyElement = if preview_bottom {
             self.preview_bottom_row(list_slot, shelf, bottom_pane, cx)
         } else {
