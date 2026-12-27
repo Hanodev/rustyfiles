@@ -73,6 +73,11 @@ Once a pull request of yours is merged here or in one of the companion projects 
 [Discord](https://discord.gg/rustyfiles): connect GitHub to your Discord account, then server name ›
 Linked Roles › Contributor.
 
+## Settings
+
+[docs/settings.md](docs/settings.md) shows where a new setting goes and how it should look, with examples. Read it
+before you add one: with this many settings, a good place matters as much as the setting.
+
 ## Texts in the interface
 
 The interface is written in Turkish and shown in 49 languages. A new text goes through
