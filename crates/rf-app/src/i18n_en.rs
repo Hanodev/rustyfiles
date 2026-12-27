@@ -476,6 +476,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Rafa ekle", "Add to shelf"),
     ("Rafa ekle	Ctrl+Shift+S", "Add to shelf	Ctrl+Shift+S"),
     ("Rafı göster/gizle", "Show/hide shelf"),
+    ("Raf, öğelerini saklasın", "The Shelf keeps its items"),
+    ("Rafa konanlar, rustyfiles kapanıp açıldığında yerinde durur.", "What you put on the Shelf is still there after rustyfiles is closed and opened again."),
     ("Yer imleri çubuğunu göster/gizle", "Show/hide the bookmarks bar"),
     ("Tam ekran", "Full screen"),
     ("Her zaman üstte", "Always on top"),

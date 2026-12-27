@@ -1641,6 +1641,8 @@ pub struct Settings {
     /// A saved session opened from the tab menu takes the place of this window's tabs (they can be reopened, Ctrl+Shift+T) instead of
     /// opening a new window (issue 41). Off by default.
     pub sessions_in_this_window: bool,
+    /// The Shelf's items are there again after a restart (kept in `shelf.json`). Off by default.
+    pub shelf_remember: bool,
     /// New tabs start split in two panes.
     pub dual_pane_new_tabs: bool,
     /// With `dual_pane_new_tabs` on: a file another program asks to be shown in its folder ("Show in folder" in a browser's
@@ -3059,6 +3061,7 @@ impl Default for Settings {
             launch_in_new_window: false,
             reuse_window_on_launch: false,
             sessions_in_this_window: false,
+            shelf_remember: false,
             dual_pane_new_tabs: false,
             reveal_single_pane: false,
             dual_pane_close: DualPaneClose::Right,

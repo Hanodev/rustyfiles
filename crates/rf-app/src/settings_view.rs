@@ -3130,6 +3130,13 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         },
         cx,
     ));
+    v.push(card(
+        p,
+        L::Inbox,
+        t!("Raf, öğelerini saklasın"),
+        Some(t!("Rafa konanlar, rustyfiles kapanıp açıldığında yerinde durur.")),
+        sw("shelf-remember", p, s.shelf_remember, |s, v| s.shelf_remember = v),
+    ));
     // the suggestions (suggest.rs): Quick setup on Home, the tips' strip (Help and tips, at M21)
     part_at(v.len(), Sub::GeneralStartup);
     v.push(card(

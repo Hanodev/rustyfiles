@@ -1,8 +1,8 @@
 //! The shelf: a staging list of items collected from different folders, to copy/move/delete
 //! them together later (Files' "Shelf pane"). Ordered, unique (case-insensitive on Windows).
 
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Default, Clone)]
 pub struct Shelf {
@@ -24,6 +24,51 @@ pub enum Pick {
 
 fn key(p: &Path) -> String {
     p.to_string_lossy().to_lowercase()
+}
+
+/// What the disk says about a path. `Unknown`: it could not tell (no access, a server that does not answer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    File,
+    Dir,
+    No,
+    Unknown,
+}
+
+/// Asks the disk. Blocking.
+pub fn look(p: &Path) -> Found {
+    match std::fs::metadata(p) {
+        Ok(m) if m.is_dir() => Found::Dir,
+        Ok(_) => Found::File,
+        // (a link whose target is gone is still an item of its folder)
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(p).is_err() => Found::No,
+        Err(_) => Found::Unknown,
+    }
+}
+
+/// The drive, or the server's share, an absolute path is on. `None` for what is on no disk (a server's address, a phone's item).
+fn root_of(p: &Path) -> Option<PathBuf> {
+    p.has_root().then(|| p.components().take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir)).collect())
+}
+
+/// Which of `items` were deleted or moved away, as `look` finds them ([`look()`], which blocks). An item whose drive or share is not
+/// there is not one of them: a USB stick that was pulled out comes back with its files. Such a drive is asked once and not for every
+/// item, as a server that is gone takes seconds to say so. An entry inside an archive is there while the archive is.
+pub fn missing(items: &[PathBuf], look: impl Fn(&Path) -> Found) -> Vec<PathBuf> {
+    let mut roots: HashMap<PathBuf, bool> = HashMap::new();
+    let mut out = Vec::new();
+    for item in items {
+        let Some(root) = root_of(item) else { continue };
+        if !*roots.entry(root.clone()).or_insert_with(|| look(&root) == Found::Dir) || look(item) != Found::No {
+            continue;
+        }
+        let holder = item.ancestors().skip(1).map(|a| look(a)).find(|f| *f != Found::No);
+        // (the drive is asked again: it may have gone since)
+        if holder == Some(Found::Dir) && look(&root) == Found::Dir {
+            out.push(item.clone());
+        }
+    }
+    out
 }
 
 impl Shelf {
@@ -55,9 +100,12 @@ impl Shelf {
         self.items.retain(|i| key(i) != k);
         self.selected.remove(&k);
     }
-    /// Drops items that no longer exist (moved/deleted elsewhere). Blocking (stats each item).
-    pub fn prune_missing(&mut self) {
-        self.items.retain(|p| p.exists());
+    /// Puts the items kept from the last time before those added since the start. Returns whether that changed anything.
+    pub fn restore(&mut self, kept: Vec<PathBuf>) -> bool {
+        let since = std::mem::take(&mut self.items);
+        let changed = self.add(kept) > 0;
+        self.add(since);
+        changed
     }
     pub fn clear(&mut self) {
         self.items.clear();
@@ -133,6 +181,58 @@ mod tests {
         assert_eq!(s.len(), 2);
         s.relocate(Path::new(r"C:\c"), Path::new(r"D:\c"));
         assert!(s.contains(Path::new(r"d:\C")));
+    }
+
+    #[test]
+    fn what_was_kept_comes_before_what_was_added_since() {
+        let mut s = shelf_of(&["new", "b"]);
+        assert!(s.restore(["a", "B"].map(PathBuf::from).to_vec()));
+        assert_eq!(s.items(), ["a", "B", "new"].map(PathBuf::from));
+        assert!(!s.restore(Vec::new()));
+        assert_eq!(s.len(), 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_what_left_its_place_on_a_drive_that_is_there_is_missing() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let disk = |p: &Path| {
+            asked.borrow_mut().push(p.to_path_buf());
+            match p.to_str().unwrap() {
+                r"C:\" | r"C:\here" => Found::Dir,
+                r"C:\here\a.txt" | r"C:\here\b.zip" => Found::File,
+                r"C:\locked\x" => Found::Unknown,
+                _ => Found::No,
+            }
+        };
+        let items = [
+            r"C:\here\a.txt",
+            r"C:\here\gone.txt",
+            r"C:\gone folder\c.txt",
+            r"C:\here\b.zip\inside.txt",
+            r"C:\locked\x",
+            r"E:\stick\one",
+            r"E:\stick\two",
+            r"\\server\share\three",
+            "ftp://server/four",
+        ]
+        .map(PathBuf::from);
+        assert_eq!(missing(&items, disk), [r"C:\here\gone.txt", r"C:\gone folder\c.txt"].map(PathBuf::from));
+        let asked = asked.borrow();
+        assert_eq!(asked.iter().filter(|p| p.starts_with(r"E:\")).count(), 1, "a drive that is gone is asked once");
+        assert!(!asked.iter().any(|p| p.starts_with("ftp:")));
+    }
+
+    #[test]
+    fn the_disk_tells_a_file_from_a_folder_and_from_nothing() {
+        let dir = std::env::temp_dir().join(format!("rf-shelf-look-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"a").unwrap();
+        let gone = dir.join("gone.txt");
+        assert_eq!((look(&dir), look(&file), look(&gone)), (Found::Dir, Found::File, Found::No));
+        assert_eq!(missing(&[file.clone(), gone.clone()], look), [gone]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn shelf_of(names: &[&str]) -> Shelf {

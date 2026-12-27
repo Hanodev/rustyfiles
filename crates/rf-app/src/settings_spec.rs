@@ -662,6 +662,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("session_tab_marks", Some(TabsOpening), State),
     p("session_tab_used", Some(TabsOpening), State),
     p("saved_sessions", Some(TabsOpening), State),
+    p("shelf_remember", Some(TabsOpening), Top),
     // 1.5 tabs/tabs
     p("new_tab_opens", Some(Tabs), Top),
     p("reuse_new_tab", Some(Tabs), Top),
@@ -1331,6 +1332,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("pages_in_new_tab", "Ayarlar ve Geri Dönüşüm Kutusu yeni sekmede açılsın", Shown::Switch),
     ("reuse_existing_tab", "Klasör zaten bir sekmede açıksa yenisini açmak yerine o sekmeye geç", Shown::Switch),
     ("sessions_in_this_window", "Kayıtlı oturumlar bu pencerede açılsın", Shown::Switch),
+    ("shelf_remember", "Raf, öğelerini saklasın", Shown::Switch),
     ("tab_close_buttons", "Sekmelerde kapatma düğmesi", Shown::Switch),
     ("tab_title_centered", "Sekmenin simgesi ve adı ortada", Shown::Switch),
     ("double_click_closes_tab", "Sekmeye çift tıklayınca kapat", Shown::Switch),

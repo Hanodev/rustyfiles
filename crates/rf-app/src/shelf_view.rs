@@ -42,29 +42,85 @@ pub struct ShelfView {
     press: Option<RowPress>,
     /// A drag of this Shelf's own rows is going on: let go over the Shelf it does nothing.
     dragging: bool,
+    /// Settings › "The Shelf keeps its items", as it was when last looked at.
+    remembers: bool,
+    /// The kept items are still being read: nothing is written until they are here, or the file would lose them.
+    reading: bool,
     _prune: Option<Task<()>>,
+    _settings_sub: Subscription,
 }
 
 impl ShelfView {
-    pub fn new(_cx: &mut Context<Self>) -> Self {
-        Self { shelf: Shelf::default(), press: None, dragging: false, _prune: None }
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let remembers = cx.global::<crate::settings::Settings>().shelf_remember;
+        let settings_sub = cx.observe_global::<crate::settings::Settings>(Self::setting_changed);
+        let mut this = Self { shelf: Shelf::default(), press: None, dragging: false, remembers, reading: false, _prune: None, _settings_sub: settings_sub };
+        if remembers {
+            this.read_kept(cx);
+        }
+        this
+    }
+
+    fn read_kept(&mut self, cx: &mut Context<Self>) {
+        self.reading = true;
+        let work = cx.background_spawn(async { crate::shelf_file::load() });
+        cx.spawn(async move |this, cx| {
+            let kept = work.await;
+            let _ = this.update(cx, |v, cx| {
+                v.reading = false;
+                let since = !v.shelf.is_empty();
+                if v.shelf.restore(kept) {
+                    // (shown at once; what was deleted meanwhile goes when the disk has said so)
+                    v.prune(cx);
+                }
+                if since {
+                    v.changed(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The Shelf's items are others now: drawn, and written when the setting asks for it.
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        if self.remembers && !self.reading {
+            crate::shelf_file::save_later(Some(self.shelf.items().to_vec()));
+        }
+        cx.notify();
+    }
+
+    fn setting_changed(&mut self, cx: &mut Context<Self>) {
+        let on = cx.global::<crate::settings::Settings>().shelf_remember;
+        if on == self.remembers {
+            return;
+        }
+        self.remembers = on;
+        if !on {
+            crate::shelf_file::save_later(None);
+        } else if !self.shelf.is_empty() {
+            // (another window's empty Shelf must not write over this one's)
+            self.changed(cx);
+        }
     }
 
     pub fn add(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) -> usize {
         let n = self.shelf.add(paths);
-        cx.notify();
+        if n > 0 {
+            self.changed(cx);
+        }
         n
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.shelf.clear();
-        cx.notify();
+        self.changed(cx);
     }
 
-    /// Drops items that were deleted/moved elsewhere (stats on a background thread).
+    /// Drops items that were deleted/moved elsewhere (stats on a background thread). Those of a drive that is not there stay.
     pub fn prune(&mut self, cx: &mut Context<Self>) {
         let items = self.shelf.items().to_vec();
-        let work = cx.background_spawn(async move { items.into_iter().filter(|p| !p.exists()).collect::<Vec<_>>() });
+        let work = cx.background_spawn(async move { rf_core::shelf::missing(&items, rf_core::shelf::look) });
         self._prune = Some(cx.spawn(async move |this, cx| {
             let gone = work.await;
             let _ = this.update(cx, |v, cx| v.remove_all(&gone, cx));
@@ -116,11 +172,7 @@ impl ShelfView {
 
     /// Drags `items` out like the file list drags its selection, so every drop target copies or moves them by its usual rules.
     fn drag_out(&mut self, items: Vec<PathBuf>, cx: &mut Context<Self>) {
-        // (an archive's entries and a server's files are at no place on a disk: they never "left" it)
-        let on_disk = {
-            let items = items.clone();
-            cx.background_spawn(async move { items.into_iter().filter(|p| p.exists()).collect::<Vec<_>>() })
-        };
+        let mut left = items.clone();
         let (tx, ended) = futures::channel::oneshot::channel::<()>();
         let done = move || {
             let _ = tx.send(());
@@ -139,7 +191,6 @@ impl ShelfView {
                 v.dragging = false;
                 cx.notify();
             });
-            let mut left = on_disk.await;
             let began = std::time::Instant::now();
             let mut wait = Duration::from_millis(250);
             // what was moved leaves the Shelf when it is gone from its old place, however long the move takes; a copy stays there
@@ -147,7 +198,13 @@ impl ShelfView {
                 cx.background_executor().timer(wait).await;
                 wait = (wait * 2).min(Duration::from_secs(4));
                 let ours_run = cx.update(|cx| cx.try_global::<crate::status_center::OpsGlobal>().is_some_and(|g| g.0.read(cx).running() > 0));
-                let (here, gone): (Vec<_>, Vec<_>) = cx.background_spawn(async move { left.into_iter().partition(|p| p.exists()) }).await;
+                let (here, gone) = cx
+                    .background_spawn(async move {
+                        let gone = rf_core::shelf::missing(&left, rf_core::shelf::look);
+                        left.retain(|p| !gone.contains(p));
+                        (left, gone)
+                    })
+                    .await;
                 left = here;
                 let told = this.update(cx, |v, cx| v.remove_all(&gone, cx));
                 if told.is_err() || (!ours_run && began.elapsed() > WATCH_AFTER_DRAG) {
@@ -165,7 +222,7 @@ impl ShelfView {
         for g in gone {
             self.shelf.remove(g);
         }
-        cx.notify();
+        self.changed(cx);
     }
 
     fn button(id: &'static str, label: &'static str, icon: L, p: &Palette, primary: bool) -> Stateful<Div> {
@@ -313,7 +370,7 @@ impl Render for ShelfView {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.shelf.remove(&remove);
-                                    cx.notify();
+                                    this.changed(cx);
                                 })),
                         ),
                 );
@@ -338,8 +395,7 @@ impl Render for ShelfView {
                 }
             })))
             .child(Self::button("shelf-clear", crate::t!("Temizle"), L::Trash, &p, false).on_click(cx.listener(|this, _, _, cx| {
-                this.shelf.clear();
-                cx.notify();
+                this.clear(cx);
             })));
 
         // files and folders dropped here go on the Shelf (issue 454: only the menu and Ctrl+Shift+S put them there); the panel shows

@@ -169,6 +169,7 @@ mod taskbar_pin;
 mod taskbar_preview;
 #[cfg(windows)]
 mod update_splash;
+mod shelf_file;
 mod shelf_view;
 mod status_center;
 mod stopped_drives;
