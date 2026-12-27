@@ -33,18 +33,23 @@ and fourth button for it.
 ## Laying out a panel
 
 1. **Title** at the top left. Actions for the whole panel at the top right, three at most. The rest go in a menu.
-2. **Most used first.** Then group things by what they are for. Don't list them in the order they were added.
+2. **Most used first.** Then group things by what they are for. Don't list them in the order they were added, or put a new one at
+   the end because that is easy.
 3. **Groups of three to eight.** Give each one a name that says what is in it. Split longer ones, and merge ones with one or two.
 4. **Names on the left, controls on the right**, lined up, so people can scan down either side.
 5. **Something that depends on another thing** goes under it, indented.
 6. **A preview goes beside the controls** that change it, and changes right away.
 7. **Two columns only when both fit.** In a narrow window the second goes under the first. Nothing gets cut off or overlaps.
+8. **Keep the same kind of control together** inside a group. When switches, pictures and lists take turns, people have to read every
+   row to find one.
+9. **Use the room of a wide window.** Give it to what gets better with more room, such as a preview. Don't stretch a row until its
+   name and its control are far apart, and don't leave a corner empty.
 
 Settings in a wide and a narrow window:
 
-![Previews in two columns, with the preview beside the settings](ux/wide.png)
+![Tabs and layout: the list with its buttons, and the preview beside it](ux/wide.png)
 
-![Appearance in one column, with the categories as icons](ux/narrow.png)
+![Tabs and layout with the preview over the list, and the categories as icons](ux/narrow.png)
 
 Fold groups people rarely need, and remember what they opened while the program runs. Never fold away a warning.
 
@@ -61,8 +66,10 @@ Fold groups people rarely need, and remember what they opened while the program 
 
 | The choice | Use |
 | --- | --- |
-| On or off | A switch |
-| Two to four choices people want to compare | Buttons or picture cards |
+| On or off, alone | A switch |
+| Several on/offs that answer one question: "what do tabs show?" | Chips in one row, under that name |
+| How something looks | Picture cards, with a simple drawing of each choice |
+| Two to four short choices | Buttons side by side |
 | More choices, or a narrow place | A list |
 | A range where the exact number doesn't matter | A slider, with the value beside it |
 | An action | A button that names it: "Empty Recycle Bin", not "OK" |
@@ -88,12 +95,16 @@ Fold groups people rarely need, and remember what they opened while the program 
 - **Take colors from the theme** (`Palette`), never a fixed one. Try it with a light theme, a dark theme and a dark accent color.
 - **The accent color is for what is on, selected or a link.** In Settings, take it from `accent_on`, so it stays readable.
 - **Text sizes and icons come from the shared sets** (`typography`, the `L` icons). Don't add a size for one place.
-- **Space separates groups, thin lines separate rows.** Don't put a box inside a box.
+- **Space separates rows, one thin line separates sections.** No line under every row, no box around every group, and never a box
+  inside a box. Things should look like part of the page, not like panels floating on it.
+- **Show it, don't describe it.** A small drawing or a live preview says more than two lines of text.
 - **Line things up**: names with names, controls with controls, across every row of a panel.
 
 ![Appearance in a light theme](ux/light.png)
 
 ## Before you send it
+
+Run it and look at the whole page or panel, not only at the part you changed.
 
 1. Can someone who never saw it find it without help? Ask one person and watch where they look first.
 2. Does it work in a narrow window, in the light and the dark theme, and with the keyboard?

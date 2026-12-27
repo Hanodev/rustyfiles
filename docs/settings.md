@@ -5,6 +5,9 @@ so each new one has to be where people will look for it.
 
 **Think of the person, not the code.** They know what they want to change. They don't know which feature or file it belongs to.
 
+**Design the section, not only the row.** A new setting changes the section it goes into. Look at the whole section before and after,
+and put it in order again if the new row makes it harder to read. "It works and it is in the list" is not finished.
+
 ## First: does it need a setting?
 
 - If nearly everyone would want it, make it the behavior and leave out the switch.
@@ -48,7 +51,7 @@ Ask these in order and stop at the first yes.
 
 ## How it looks
 
-![Appearance: panes in two columns, with a preview at the top right](settings/page.png)
+![Tabs and layout: one list with a button for each section, and the preview beside it](settings/page.png)
 
 - **Use the shared parts** in `settings_panes.rs`. Don't draw a card, a border or a reset button of your own.
 - **A row is** the name, an info button if it needs one, the reset arrow, and the control.
@@ -64,7 +67,16 @@ Ask these in order and stop at the first yes.
 
   ![Loop videos, found by search while DirectLook is off](settings/depends.png)
 
-- **One switch for on and off, a list for choices.** Don't use two switches for three choices.
+- **Pick the control by the question.** Don't use two switches for three choices.
+
+  | The setting | Draw it as |
+  | --- | --- |
+  | Changes how something looks, two to five choices | Picture cards (`picture_card`), with a line drawing of each |
+  | A few short choices | Buttons side by side. `dropdown` does it by itself when they fit. |
+  | More or longer choices | A list (`dropdown`) |
+  | On or off, next to others that answer the same question | A chip (`Chips` in `settings_groups.rs`) |
+  | On or off, alone, or with settings under it | A switch |
+
 - **A wide control goes under its name**, not beside it. Use `wide_controls`.
 - **A pane shows 12 settings at most**, not counting the ones under another setting. A test checks it. Nine older panes are longer.
   They may get shorter, never longer.
@@ -80,6 +92,24 @@ Ask these in order and stop at the first yes.
 6. Add a link in `settings_related.rs` if people may look somewhere else.
 7. Run `cargo test -p rf-app --lib settings`. It fails when a setting has no place or no English text.
 
+## The list, the buttons and the preview
+
+- **A page is one long list.** Every section is open. The buttons over the list jump to a section and stay at the top. Only shops
+  and very long lists fold: `wide` in `SUBS`.
+- **No boxes, and no lines between settings.** A section is its name and its rows on the page itself, with one thin line before the
+  next section. In a long section, a `Head` in the table names a few settings that belong together.
+- **Nothing folds inside a section.** A setting that needs another one stands under it.
+- **Tabs and layout and File list have a table** of their sections: `settings_groups.rs`. Put a new setting there, by its title. One
+  you forget stands at the end of its section.
+- **Switches that answer the same question** ("what does the sidebar show?") are `Chips` in that table: one row, one name.
+- **The same order in every section**: what turns its parts on, choices with pictures, other choices, chips, and last the switches
+  that stand alone or have settings under them. A setting may stay beside the one it belongs to, even if that bends the order.
+- **A chip is ticked while the thing is shown.** For a "Hide…" setting, add it to `HIDES` and name what it hides in `SHORT`.
+- **A shorter name** in `SHORT` shows on the page only. The search and the preview keep the full title.
+- **The preview shows a setting before it's turned on.** A switch or a choice that uses the shared parts gets that by itself. Draw
+  what it changes in `settings_live`, and add a short demo in `settings_live/demos.rs` if it's about a click or a key.
+- **The button at the top right puts the preview away**, on every page, until it's clicked again. The list then takes its room.
+
 ## Moving or renaming a pane
 
 - Change it in `SUBS` in `settings_nav.rs`. A new category also needs its address in `arg_of_cat`.
@@ -88,13 +118,31 @@ Ask these in order and stop at the first yes.
 
 A new category needs the maintainer's yes first. So does moving a setting that is already in a release.
 
+## Mistakes we made, so you don't have to
+
+| What went wrong | Do this |
+| --- | --- |
+| A box around every section and a line under every row made the page look like floating panels | Rows go on the page itself. Space and small names group them. |
+| Folds inside folds hid settings two clicks deep | One list, always open, with buttons that jump |
+| An explanation under every row turned the page into a wall of text | A clear name, then the info button and the preview |
+| Switches, pictures and lists took turns, so every row had to be read | The order above |
+| Ten switches in a row all looked equally important | Chips under one name. Keep switches for what stands alone. |
+| Names repeated their section: "Close buttons on tabs", under Tabs | A shorter name in `SHORT` |
+| Chips said "Hide…", so a lit one meant that something was gone | Name what is shown, and add the setting to `HIDES` |
+| A wide window had a narrow list and an empty corner | Let the preview take the room that is left, in width and height |
+| A name was wrong for one of the settings under it | Read the name together with each one: "Also show: Shortcut arrows" |
+
 ## Check it before you send it
 
+**Look at it running**, not only at the code. The tests can't see a messy page.
+
+- Scroll the whole page from top to bottom, not only to your setting. Does your section still read at a glance?
+- Look at it in a wide window, a narrow one, a light theme and a dark one, and with the preview hidden.
+- Hover over the setting: the preview shows what it does. Click it: the right value is saved. Turn it off: what needs it goes away.
 - Someone who never saw the feature can guess the category. Ask a friend: "Where would you look for this?"
 - Search finds it by the words people use, not only by the feature's name.
 - `rustyfiles.exe --settings=#field_name` opens it.
-- It fits in a narrow window.
-- The pull request says where the setting is and why, with a picture of it in its pane.
+- The pull request says where the setting is and why, with a picture of the whole section.
 
 ## Examples
 

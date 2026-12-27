@@ -76,7 +76,8 @@ Linked Roles › Contributor.
 ## Settings
 
 [docs/settings.md](docs/settings.md) shows where a new setting goes and how it should look, with examples. Read it
-before you add one: with this many settings, a good place matters as much as the setting.
+before you add one: with this many settings, a good place matters as much as the setting. It also lists the mistakes we made
+while laying out these pages, so you can skip them.
 
 ## Organizing the interface
 

@@ -17,7 +17,8 @@ Short rules for a tool that writes code here (and for the person driving it). Th
 
 ## What goes into a pull request
 
-- **One change.** No refactoring, renaming or tidying beside it.
+- **One change.** No refactoring, renaming or tidying beside it. (Putting the section you add to in order is part
+  of an interface change, see below.)
 - **Never run `cargo fmt`** and do not reformat lines you did not change: the tree is not formatted
   with rustfmt, and a reformatted file cannot be reviewed.
 - **Only the files of the change.** Keep your own files out: screenshot folders
@@ -46,6 +47,16 @@ Short rules for a tool that writes code here (and for the person driving it). Th
   and why. Ask in the issue before you add a category or a pane.
 - **Interface:** read [docs/ux.md](docs/ux.md) before you add a button, menu item, panel or dialog, or move one.
   Say in the pull request where it is and why.
+- **A change people can see is a design change, even one switch.** This holds for every change to Settings and
+  to the rest of the interface. Compiling, passing the tests and being in the list is not finished. Every time:
+  1. **Before:** look at the whole page or panel it goes into, and say in one line what the person is trying
+     to do there.
+  2. **Place and control:** follow the order and the table of controls in the guides. Never add a row at the
+     end because it is easy, and never a switch only because the value is a `bool`.
+  3. **Keep the page tidy:** if your change makes the section longer or mixed, put that section in order in the
+     same change. That is part of it, not tidying beside it. Leave the other sections alone.
+  4. **After:** run it and look at the whole page: wide, narrow, light and dark. Fix what looks off before you
+     call it done, and say which of these you did not look at.
 - **Interface texts** are written in Turkish inside `t!("...")`, with the English in
   `crates/rf-app/src/i18n_en.rs`. If you do not know Turkish, put the English in both places and say
   so in the pull request. Do not edit `crates/rf-app/locales/*.json`: the maintainer runs the
