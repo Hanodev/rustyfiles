@@ -118,6 +118,8 @@ struct Ui {
     /// How wide the Settings pane was at its last paint, logical px (0: not painted yet). The list of pages is drawn as a strip of
     /// icons when the pane is narrow ([`nav_is_strip`]).
     pane_w: f32,
+    /// The height beside the list that the preview has, measured at paint; 0 before the first one.
+    side_h: f32,
     /// The settings the search last folded ([`ranked_kept`]): kept while the pages give the same settings in the same language, so
     /// that a redraw while results are shown (a hover, a refresh) only compares the query with them.
     searched: Option<Searched>,
@@ -151,6 +153,17 @@ const NAV_STRIP_W: f32 = 60.0;
 /// The most a page takes of a wide window, with the margins at its two sides (room for two columns of panes).
 const PAGE_MAX_W: f32 = 1320.0;
 const PAGE_MARGINS: f32 = 48.0;
+/// The page's room from which its preview stands beside the list.
+const PREVIEW_BESIDE_FROM: f32 = 740.0;
+const PREVIEW_GAP: f32 = 24.0;
+/// What the words under the preview take of its height, with the margin at the bottom.
+const PREVIEW_WORDS_H: f32 = 96.0;
+/// The most a list takes: names and controls too far apart are hard to read across.
+const LIST_MAX_W: f32 = 1100.0;
+const LIST_MIN_W: f32 = 420.0;
+/// The most a page with a preview takes, and the most one of the plain pictures does.
+const PREVIEW_PAGE_MAX_W: f32 = 2400.0;
+const PICTURE_MAX_W: f32 = 760.0;
 
 /// Where the search box is drawn: (at the top of the list of pages, in the page). It stands at the top of the list on every page,
 /// so that moving between pages does not move it (the owner, 2026-12-25: on the Overview it was the page's own, and it jumped out of
@@ -172,7 +185,7 @@ fn ui(cx: &mut App) -> &mut Ui {
         let last = cx.try_global::<Settings>().map(|s| s.settings_page.clone()).unwrap_or_default();
         let at = nav::place_from_arg(&last).place.filter(|p| p.sub.is_some_and(nav::on_this_system)).unwrap_or(Place::sub(Sub::Overview));
         let focus_search = at.sub == Some(Sub::Overview);
-        cx.set_global(Ui { at, trail: Vec::new(), query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, searched: None, link: None, focus_search, filter: None, filter_page: None });
+        cx.set_global(Ui { at, trail: Vec::new(), query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, side_h: 0.0, searched: None, link: None, focus_search, filter: None, filter_page: None });
     }
     cx.global_mut::<Ui>()
 }
@@ -180,8 +193,41 @@ fn ui(cx: &mut App) -> &mut Ui {
 /// How wide the settings of the page shown are (the pane without the list of pages), logical px; 0 before the first paint. The store
 /// page chooses how many cards go in a row by it.
 pub(crate) fn content_width(cx: &mut App) -> f32 {
+    let page = page_width(cx);
+    match ui(cx).at.sub {
+        Some(Sub::Overview) => page,
+        _ => {
+            let cat = ui(cx).at.cat;
+            page_columns(page, cat, preview_on(cat, cx)).0
+        },
+    }
+}
+
+/// The whole page's room, its preview with it.
+fn page_width(cx: &mut App) -> f32 {
     let w = ui(cx).pane_w;
-    if w <= 0.0 { 0.0 } else { (w - if nav_is_strip(w) { NAV_STRIP_W } else { NAV_W }).min(PAGE_MAX_W) - PAGE_MARGINS }
+    if w <= 0.0 { 0.0 } else { (w - if nav_is_strip(w) { NAV_STRIP_W } else { NAV_W }).min(page_max(ui(cx).at.cat)) - PAGE_MARGINS }
+}
+
+fn page_max(cat: Cat) -> f32 {
+    if crate::settings_preview::has(cat) { PREVIEW_PAGE_MAX_W } else { PAGE_MAX_W }
+}
+
+/// Whether a category has a preview and the person has not put it away.
+fn preview_on(cat: Cat, cx: &App) -> bool {
+    crate::settings_preview::has(cat) && !cx.try_global::<Settings>().is_some_and(|s| s.settings_preview_hidden)
+}
+
+/// The widths of a page's list and of the preview beside it (0: none beside it, the preview stands over the list or there is none).
+fn page_columns(page: f32, cat: Cat, preview: bool) -> (f32, f32) {
+    if !preview || page < PREVIEW_BESIDE_FROM {
+        return (page.min(LIST_MAX_W), 0.);
+    }
+    // (the small window shows more the larger it is and takes all the list leaves; the plain pictures only grow)
+    let (share, most, side_most) = if matches!(cat, Cat::Tabs | Cat::Files) { (0.4, 640., f32::MAX) } else { (0.5, 900., PICTURE_MAX_W) };
+    let list = (page * share).clamp(LIST_MIN_W, most).min(page - PREVIEW_GAP - 296.).floor();
+    let side = (page - PREVIEW_GAP - list).min(side_most);
+    ((page - PREVIEW_GAP - side).min(most), side)
 }
 
 /// A setting found while every page is built for the search: its texts and where it is.
@@ -971,6 +1017,9 @@ fn remember(trail: &mut Vec<(Place, Pixels)>, page: (Place, Pixels)) {
 fn show_place(place: Place, cx: &mut App) {
     AIM.with(|a| a.set(None));
     crate::settings_panes::forget();
+    crate::settings_try::forget();
+    crate::settings_live::forget();
+    crate::settings_jump::forget();
     // (a page opened with no query in the box leaves a chip's list: with a query the chip stays, so Back finds the same results)
     if ui(cx).query_now.is_empty() {
         let u = ui(cx);
@@ -1112,6 +1161,12 @@ pub fn go_up(cx: &mut App) -> bool {
 /// reader is told the state.)
 pub(crate) fn switch(id: impl Into<ElementId>, p: &Palette, on: bool, toggle: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
     let id: ElementId = id.into();
+    let toggle: crate::settings_try::Click = std::rc::Rc::new(toggle);
+    crate::settings_panes::has_switch(on, toggle.clone());
+    let toggle = move |window: &mut Window, cx: &mut App| {
+        crate::settings_try::picked();
+        toggle(window, cx);
+    };
     if p.liquid {
         crate::liquid::switch_track(id, p, on, false, toggle)
     } else {
@@ -1159,7 +1214,9 @@ pub(crate) fn worded_switch(id: impl Into<ElementId>, p: &Palette, on: bool, tog
 
 /// Switch bound to a boolean setting.
 pub(crate) fn sw(id: &'static str, p: &Palette, on: bool, set: fn(&mut Settings, bool)) -> AnyElement {
-    switch(id, p, on, move |_, cx| settings::update(cx, |s| set(s, !on)))
+    let control = switch(id, p, on, move |_, cx| settings::update(cx, |s| set(s, !on)));
+    crate::settings_panes::can_try(crate::settings_try::switched(on, set), None);
+    control
 }
 
 /// A button showing the current value; clicking opens the choices in our menu.
@@ -1177,7 +1234,74 @@ fn size_steps<const N: usize>(px: [f32; N], default: u8) -> Vec<(u8, String)> {
         .collect()
 }
 
+/// A setting whose choices are pictures under its name; the one under the pointer is shown in the page's preview.
+#[allow(clippy::too_many_arguments)]
+fn picture_card<T: Copy + PartialEq + 'static>(
+    p: &Palette,
+    icon: L,
+    title: &str,
+    desc: Option<&str>,
+    id: &'static str,
+    current: T,
+    options: Vec<(T, String)>,
+    preview: fn(&Palette, crate::settings_cards::View, T) -> AnyElement,
+    own: &'static str,
+    set: fn(&mut Settings, T),
+) -> AnyElement {
+    crate::settings_panes::can_try(crate::settings_try::of_choices(changes_of(&options, set)), Some(id));
+    let row = shell(p)
+        .child(card_body(p, icon, title.to_string().into(), desc.map(|d| d.to_string().into()), None))
+        .child(crate::settings_cards::pick_drawings(id, p, current, options, preview, vec![own], set))
+        .into_any_element();
+    crate::settings_groups::titled(title.to_string(), row)
+}
+
+/// What picking each of `options` changes.
+fn changes_of<T: Copy + 'static>(options: &[(T, String)], set: impl Fn(&mut Settings, T) + Copy + 'static) -> Vec<crate::settings_try::Change> {
+    options.iter().map(|&(v, _)| std::rc::Rc::new(move |s: &mut Settings| set(s, v)) as crate::settings_try::Change).collect()
+}
+
+/// The page whose rows are being made.
+pub(crate) fn sub_now() -> Sub {
+    COLLECT_AT.with(|a| a.get().0)
+}
+
+/// The row of a switch that is a chip of its section (`settings_groups`): the switch made just before it, under the setting's title.
+fn chip_of(p: &Palette, title: &str, desc: Option<&str>) -> Option<AnyElement> {
+    let sub = sub_now();
+    if !crate::settings_panes::flat() || !crate::settings_groups::is_chip(sub, title) {
+        return None;
+    }
+    let mut next = crate::settings_panes::hold_next();
+    let Some((on, click)) = next.toggle() else {
+        crate::settings_panes::give_next(next);
+        return None;
+    };
+    let title: SharedString = title.to_string().into();
+    let desc: Option<SharedString> = desc.map(|d| d.to_string().into());
+    crate::settings_try::note(sub, &title, next.trial(), desc.clone());
+    let shown = crate::settings_groups::short(sub, &title).map_or_else(|| title.clone(), SharedString::from);
+    let ticked = on != crate::settings_groups::hides(&title);
+    let chip = crate::settings_try::chip(ElementId::Name(format!("chip-{sub:?}-{title}").into()), p, sub, title.clone(), shown.clone(), None, ticked)
+        .aria_label(shown)
+        .when_some(desc, |d, desc| d.tooltip(move |_, cx| rf_ui::tooltip::text(desc.clone(), cx)))
+        .on_click(move |_, window, cx| {
+            crate::settings_try::picked();
+            click(window, cx);
+        });
+    Some(crate::settings_groups::titled(title.clone(), found_mark(&title, p, chip).into_any_element()))
+}
+
 pub(crate) fn dropdown<T: Copy + PartialEq + 'static>(id: &'static str, p: &Palette, current: T, options: Vec<(T, String)>, set: fn(&mut Settings, T)) -> AnyElement {
+    // (on a page a few short choices stand side by side: each is seen, a click away, and shown in the preview under the pointer)
+    let labels: Vec<String> = options.iter().map(|(_, l)| l.clone()).collect();
+    if crate::settings_panes::flat() && crate::settings_try::fits(&labels) {
+        let at = options.iter().position(|(v, _)| *v == current).unwrap_or(usize::MAX);
+        let changes = changes_of(&options, set);
+        crate::settings_panes::can_try(crate::settings_try::of_choices(changes.clone()), Some(id));
+        return crate::settings_try::segments(id, p, sub_now(), labels, at, changes);
+    }
+    crate::settings_panes::can_try(Default::default(), None);
     dropdown_with_disabled(id, p, current, options, |_| false, set)
 }
 
@@ -1445,21 +1569,25 @@ fn flat_row(p: &Palette, title: SharedString, desc: Option<SharedString>, contro
 /// The surface of one setting: a card of its own, or in a pane a stretch of the pane's under a thin line.
 pub(crate) fn shell(p: &Palette) -> Div {
     if crate::settings_panes::flat() {
-        return v_flex().w_full().border_t_1().border_color(crate::settings_panes::line(p));
+        return v_flex().w_full();
     }
     v_flex().w_full().rounded(theme::RADIUS).bg(p.hover).border(tokens::BORDER).border_color(p.border)
 }
 
 /// [`shell`] for a row that has no card of its own outside a pane (the Dock's and the desktop's).
-pub(crate) fn row_shell(p: &Palette) -> Div {
-    v_flex().w_full().when(crate::settings_panes::flat(), |d| d.border_t_1().border_color(crate::settings_panes::line(p)))
+pub(crate) fn row_shell(_: &Palette) -> Div {
+    v_flex().w_full()
 }
 
 /// One setting row.
 pub(crate) fn card(p: &Palette, icon: L, title: &str, desc: Option<&str>, control: AnyElement) -> AnyElement {
-    shell(p)
+    if let Some(chip) = chip_of(p, title, desc) {
+        return chip;
+    }
+    let row = shell(p)
         .child(card_body(p, icon, title.to_string().into(), desc.map(|d| d.to_string().into()), Some(control)))
-        .into_any_element()
+        .into_any_element();
+    crate::settings_groups::titled(title.to_string(), row)
 }
 
 /// The row of a setting whose text names the key of a command (`settings_keys`, issue 6326): the key the command has now stands
@@ -1474,9 +1602,10 @@ fn key_card(p: &Palette, s: &Settings, icon: L, title: &str, desc: Option<&str>,
     let shown = without_bracket(title).map_or_else(|| title_now(title, s), str::to_string);
     let desc = desc.map(|d| desc_now(title, d, s));
     let links = links.into_iter().map(|l| key_link(p, title, l)).collect();
-    shell(p)
+    let row = shell(p)
         .child(card_body_linked(p, icon, title.to_string().into(), shown.into(), links, false, desc.map(Into::into), Some(control)))
-        .into_any_element()
+        .into_any_element();
+    crate::settings_groups::titled(title.to_string(), row)
 }
 
 /// The keys a command has now, as a link: a click opens Shortcuts in rustyfiles with the command's row marked (it does not record).
@@ -1617,14 +1746,33 @@ fn disk_kinds(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
     )
 }
 
+/// The lists of switches that were a folding card each.
+const UNFOLDED: &[&str] = &["sidebar", "home-sections", "columns", "toolbar-buttons", "address-buttons", "thumbnails"];
+
 /// A card that opens to show `children` (state kept per `key`).
 fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&str>, control: Option<AnyElement>, children: impl FnOnce() -> Vec<AnyElement>, cx: &mut App) -> AnyElement {
     let open = ui(cx).open.contains(key);
+    if crate::settings_panes::flat() && crate::settings_groups::arranged(sub_now()) {
+        // (nothing folds inside a section: the table puts these among the section's own rows)
+        if UNFOLDED.contains(&key) {
+            return crate::settings_groups::many(expander_kids(key, children));
+        }
+        if key == "startup" {
+            let said = crate::settings_panes::hold_next();
+            ROW_PICKED.with(|r| r.set(false));
+            let kids = expander_kids(key, children);
+            crate::settings_panes::give_next(said);
+            // (the pages are for one of the choices)
+            let shown = cx.global::<Settings>().startup == StartupPref::Pages || ROW_PICKED.with(|r| r.replace(false));
+            let head = card_body(p, icon, title.to_string().into(), desc.map(|d| d.to_string().into()), control);
+            return crate::settings_groups::titled(title.to_string(), shell(p).child(head).when(shown, |d| d.children(kids)).into_any_element());
+        }
+    }
     let body = expander_head(key, p, icon, title, desc, control, open);
     // (a search looks inside closed expanders too)
     let kids = if open || collecting() { Some(expander_kids(key, children)) } else { None };
     if crate::settings_panes::flat() {
-        return shell(p).child(body).children(kids.into_iter().flatten()).into_any_element();
+        return crate::settings_groups::titled(title.to_string(), shell(p).child(body).children(kids.into_iter().flatten()).into_any_element());
     }
     shell(p).child(body).when_some(kids.filter(|_| open), |d, kids| d.child(div().h(px(1.)).bg(p.divider)).child(v_flex().py_1().children(kids))).into_any_element()
 }
@@ -1694,6 +1842,10 @@ impl Kid {
 /// takes its clicks. It is still on the page, where the search sends people and where its reset reaches it; it only cannot be
 /// changed by mistake while it would not do anything.
 pub(crate) fn inert_row(row: AnyElement) -> AnyElement {
+    crate::settings_groups::keep_title(row, dimmed)
+}
+
+fn dimmed(row: AnyElement) -> AnyElement {
     div()
         .relative()
         // The cover stops the mouse only: Tab still reaches a control under it (GPUI has no way for a parent to take its children
@@ -1723,16 +1875,17 @@ fn control_key(k: &Keystroke) -> bool {
 
 /// Where a line under a row starts: under the row's name, which a pane's rows have further left (no icon before it).
 fn line_indent(indent: f32) -> f32 {
-    match crate::settings_panes::flat() {
-        false => indent,
-        true if indent > 50. => 60.,
-        true => 40.,
+    if !crate::settings_panes::flat() {
+        return indent;
     }
+    // (a step to the right for a setting under another one, as its name has)
+    let under = COLLECT_AT.with(|a| a.get()).1.is_some_and(|key| !UNFOLDED.contains(&key));
+    crate::settings_panes::INSET + if under { crate::settings_panes::STEP } else { 0. }
 }
 
 /// The room before a line under a row: it starts where the row's name does.
 pub(crate) fn line_room() -> Pixels {
-    px(if crate::settings_panes::flat() { 40. } else { 56. })
+    px(if crate::settings_panes::flat() { crate::settings_panes::INSET } else { 56. })
 }
 
 /// A setting with its rows under it: under one line in a card, in a pane each under its own (`flat_child`).
@@ -1763,16 +1916,21 @@ pub(crate) fn turn_on_line(p: &Palette, id: impl Into<ElementId>, indent: f32, t
 /// A row that waits for the switch `title` names: as it is while that one is on; else dimmed and closed to clicks, with the line
 /// "Turn on ‘title’ to use this." and a button that does it, under it (a page hero's rows, and the lists that were an expander's
 /// children: one level only; design 1.0, F9).
-pub(crate) fn needs_on(p: &Palette, id: impl Into<ElementId>, met: bool, title: &str, row: AnyElement, turn_on: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
+pub(crate) fn needs_on(p: &Palette, id: impl Into<ElementId>, met: bool, title: &str, mut row: AnyElement, turn_on: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
     if met {
         return row;
     }
+    let own = crate::settings_groups::title_of(&mut row);
     // (in a pane one line stands for all the rows that wait for the same switch; a row a search or a link picked is shown under it)
     if crate::settings_panes::flat() {
         let picked = ROW_PICKED.with(|r| r.replace(false));
         let said = WAITS_FOR.with(|w| w.borrow_mut().replace(title.to_string())).as_deref() == Some(title);
         let line = (!said).then(|| turn_on_line(p, id, 50., turn_on_to_use(title), t!("Şimdi aç"), turn_on));
-        return v_flex().w_full().children(line).children(picked.then(|| inert_row(row))).into_any_element();
+        let waiting = v_flex().w_full().children(line).children(picked.then(|| inert_row(row))).into_any_element();
+        return match own {
+            Some(own) => crate::settings_groups::titled(own, waiting),
+            None => waiting,
+        };
     }
     let text = t!("Bunu kullanmak için önce “{x}” ayarını açın.").replace("{x}", title);
     v_flex().child(inert_row(row)).child(turn_on_line(p, id, 50., text, t!("Şimdi aç"), turn_on)).into_any_element()
@@ -1781,7 +1939,9 @@ pub(crate) fn needs_on(p: &Palette, id: impl Into<ElementId>, met: bool, title: 
 /// A row that does nothing for another reason than a switch to turn on, with the one line that says why under it (no button).
 /// `indent` as [`turn_on_line`]'s.
 pub(crate) fn inert_with_line(p: &Palette, indent: f32, text: impl Into<SharedString>, row: AnyElement) -> AnyElement {
-    v_flex().child(inert_row(row)).child(div().pl(px(line_indent(indent))).pr_4().pb_2().child(typography::CAPTION.apply(div()).whitespace_normal().text_color(p.text_secondary).child(text.into()))).into_any_element()
+    crate::settings_groups::keep_title(row, |row| {
+        v_flex().child(inert_row(row)).child(div().pl(px(line_indent(indent))).pr_4().pb_2().child(typography::CAPTION.apply(div()).whitespace_normal().text_color(p.text_secondary).child(text.into()))).into_any_element()
+    })
 }
 
 /// The line over the children of an expander whose switch is off: "Turn on ‘X’ to use these."
@@ -1805,14 +1965,30 @@ fn open_once(key: &'static str, cx: &mut App) {
 /// button that turns it on. Turning the switch on opens the card once in a session.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn toggle_expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&str>, on: bool, set: fn(&mut Settings, bool), children: impl FnOnce() -> Vec<Kid>, cx: &mut App) -> AnyElement {
+    if key == "vertical-tabs" && crate::settings_panes::flat() {
+        return tabs_place(key, p, icon, title, on, set, children);
+    }
     let control = switch(SharedString::from(format!("exp-sw-{key}")), p, on, move |_, cx| {
         if !on {
             open_once(key, cx);
         }
         settings::update(cx, |s| set(s, !on));
     });
+    crate::settings_panes::can_try(crate::settings_try::switched(on, set), None);
     let line = turn_on_to_use(title);
     need_expander(key, p, icon, title, desc, control, on, line, t!("Şimdi aç"), move |_, cx| settings::update(cx, |s| set(s, true)), children, cx)
+}
+
+/// Vertical tabs on a page: where the tabs stand is easier to pick from two pictures than from the name of one of them.
+fn tabs_place(key: &'static str, p: &Palette, icon: L, title: &str, on: bool, set: fn(&mut Settings, bool), children: impl FnOnce() -> Vec<Kid>) -> AnyElement {
+    let options = vec![(false, t!("Üstte").to_string()), (true, t!("Yanda").to_string())];
+    let head = picture_card(p, icon, title, None, "tabs-place", on, options, crate::settings_cards::tabs_place_drawing, "vertical_tabs", set);
+    ROW_PICKED.with(|r| r.set(false));
+    let kids = expander_kids(key, children);
+    let waiting = !on && kids.iter().any(|k| k.needs_parent && k.picked);
+    let line = waiting.then(|| turn_on_line(p, "exp-on-vertical-tabs", 56., turn_on_to_use(title), t!("Şimdi aç"), move |_, cx| settings::update(cx, |s| set(s, true))));
+    let rows = kids.into_iter().filter(|k| kid_shown(on, k.needs_parent, k.picked)).map(|k| if !on && k.needs_parent { inert_row(k.row) } else { k.row });
+    crate::settings_groups::titled(title.to_string(), v_flex().w_full().child(head).children(line).children(rows).into_any_element())
 }
 
 /// Whether a child stands under its parent in a pane: one that needs the parent only while that is on, or when a search or a
@@ -1823,6 +1999,24 @@ fn kid_shown(met: bool, needs_parent: bool, picked: bool) -> bool {
 
 /// More children than this fold behind a chevron in a pane.
 const LONG_LIST: usize = 8;
+
+/// A parent that is a chip, or that turns a whole section on: the table puts it and its children where they belong, each by its own title.
+#[allow(clippy::too_many_arguments)]
+fn head_and_kids(key: &'static str, p: &Palette, head: AnyElement, met: bool, line: String, label: &str, turn_on: impl Fn(&mut Window, &mut App) + 'static, children: impl FnOnce() -> Vec<Kid>) -> AnyElement {
+    ROW_PICKED.with(|r| r.set(false));
+    let mut turn_on = Some(turn_on);
+    let mut rows = vec![head];
+    for kid in expander_kids(key, children).into_iter().filter(|k| kid_shown(met, k.needs_parent, k.picked)) {
+        if met || !kid.needs_parent {
+            rows.push(kid.row);
+            continue;
+        }
+        // (the first one a search picked brings the line that turns its parent on)
+        let over = turn_on.take().map(|run| turn_on_line(p, SharedString::from(format!("exp-on-{key}")), 56., line.clone(), label, run));
+        rows.push(crate::settings_groups::keep_title(inert_row(kid.row), |row| v_flex().children(over).child(row).into_any_element()));
+    }
+    crate::settings_groups::many(rows)
+}
 
 /// [`toggle_expander`] for a parent that is not a switch: `control` is the header's control (a list), `met` whether the children
 /// apply with its value, `line` what to choose for them, and `turn_on` what the line's button (`label`) sets.
@@ -1845,20 +2039,27 @@ pub(crate) fn need_expander(
     // In a pane the children stand under their parent and are gone while it is off; one that a search or a link picked is shown
     // then too, with the line that turns the parent on. A long list keeps the card's chevron.
     if crate::settings_panes::flat() {
+        if let Some(chip) = chip_of(p, title, desc) {
+            return head_and_kids(key, p, chip, met, line, label, turn_on, children);
+        }
+        if UNFOLDED.contains(&key) && crate::settings_groups::arranged(sub_now()) {
+            let head = shell(p).child(card_body(p, icon, title.to_string().into(), desc.map(|d| d.to_string().into()), Some(control))).into_any_element();
+            return head_and_kids(key, p, crate::settings_groups::titled(title.to_string(), head), met, line, label, turn_on, children);
+        }
         let said = crate::settings_panes::hold_next();
         ROW_PICKED.with(|r| r.set(false));
         let kids = expander_kids(key, children);
         crate::settings_panes::give_next(said);
         let waiting = !met && kids.iter().any(|k| k.needs_parent && k.picked);
         let rows: Vec<AnyElement> = kids.into_iter().filter(|k| kid_shown(met, k.needs_parent, k.picked)).map(|k| if !met && k.needs_parent { inert_row(k.row) } else { k.row }).collect();
-        let folds = rows.len() > LONG_LIST;
+        let folds = rows.len() > LONG_LIST && !crate::settings_groups::arranged(sub_now());
         let head = if folds {
             expander_head(key, p, icon, title, desc, Some(control), open).into_any_element()
         } else {
             card_body(p, icon, title.to_string().into(), desc.map(|d| d.to_string().into()), Some(control)).into_any_element()
         };
         let line = waiting.then(|| turn_on_line(p, SharedString::from(format!("exp-on-{key}")), 56., line, label, turn_on));
-        return shell(p).child(head).children(line).when(!folds || open, |d| d.children(rows)).into_any_element();
+        return crate::settings_groups::titled(title.to_string(), shell(p).child(head).children(line).when(!folds || open, |d| d.children(rows)).into_any_element());
     }
     let body = expander_head(key, p, icon, title, desc, Some(control), open);
     let kids = expander_kids(key, children);
@@ -1875,11 +2076,18 @@ pub(crate) fn need_expander(
 
 /// A child row in a pane, under its own thin line.
 fn flat_child(p: &Palette, icon: Option<L>, title: &str, desc: Option<&str>, control: AnyElement) -> AnyElement {
-    let at = COLLECT_AT.with(|a| a.replace((a.get().0, Some(""))));
+    if let Some(chip) = chip_of(p, title, desc) {
+        return chip;
+    }
+    // (a row of a list that is not folded stands among its section's own rows, no step to the right)
+    let at = COLLECT_AT.with(|a| {
+        let at = a.get();
+        a.replace((at.0, at.1.filter(|key| !(UNFOLDED.contains(key) && crate::settings_groups::arranged(at.0))).map(|_| "")))
+    });
     let picture = icon.map(|i| Icon::new(i).size(icon::MD).text_color(p.text_secondary).into_any_element());
     let row = flat_row(p, title.to_string().into(), desc.map(|d| d.to_string().into()), Some(control), crate::settings_panes::Extra { picture, ..Default::default() });
     COLLECT_AT.with(|a| a.set(at));
-    shell(p).child(row).into_any_element()
+    crate::settings_groups::titled(title.to_string(), shell(p).child(row).into_any_element())
 }
 
 /// A child row inside an expander (no icon, indented like Files).
@@ -1936,8 +2144,66 @@ fn sub_icon(p: &Palette, icon: L, title: &str, desc: Option<&str>, control: AnyE
     found_mark(title, p, row).into_any_element()
 }
 
+/// (key, id, label, off unless asked for)
+pub(crate) const TOOLBAR_BUTTONS: [(&str, &str, &str, bool); 40] = [
+    ("new", "tb-new", "Yeni", false),
+    ("newfolder", "tb-newfolder", "Yeni klasör", true),
+    ("cut", "tb-cut", "Kes", false),
+    ("copy", "tb-copy", "Kopyala", false),
+    ("paste", "tb-paste", "Yapıştır", false),
+    ("rename", "tb-rename", "Yeniden adlandır", false),
+    ("share", "tb-share", "Paylaş", false),
+    ("ferry", "tb-ferry", "Ferry ile gönder", true),
+    ("rotateleft", "tb-rotateleft", "Sola döndür", true),
+    ("rotateright", "tb-rotateright", "Sağa döndür", true),
+    ("delete", "tb-delete", "Sil", false),
+    ("props", "tb-props", "Özellikler", false),
+    ("edit", "tb-edit", "Metin düzenleyicide düzenle", true),
+    ("terminal", "tb-terminal", "Terminalde aç", true),
+    ("terminaladmin", "tb-terminaladmin", "Terminalde yönetici olarak aç", true),
+    ("hidden", "tb-hidden", "Gizli öğeleri göster/gizle", true),
+    ("extensions", "tb-extensions", "Dosya uzantıları", true),
+    ("dual", "tb-dual", "Çift panel", true),
+    ("shelf", "tb-shelf", "Raf", true),
+    ("refresh", "tb-refresh", "Yenile", true),
+    ("undo", "tb-undo", "Geri al", true),
+    ("redo", "tb-redo", "Yinele", true),
+    ("selectall", "tb-selectall", "Tümünü seç", true),
+    ("selectnone", "tb-selectnone", "Hiçbirini seçme", true),
+    ("invertsel", "tb-invertsel", "Seçimi tersine çevir", true),
+    ("selectsame", "tb-selectsame", "Aynı türdekileri seç", true),
+    ("compress", "tb-compress", "Sıkıştır", true),
+    ("extract", "tb-extract", "Çıkar", true),
+    ("viewdetails", "tb-viewdetails", "Ayrıntılar görünümü", true),
+    ("viewlist", "tb-viewlist", "Liste görünümü", true),
+    ("viewcards", "tb-viewcards", "Kart görünümü", true),
+    ("viewgrid", "tb-viewgrid", "Izgara görünümü", true),
+    ("viewphotos", "tb-viewphotos", "Fotoğraf görünümü", true),
+    ("viewcolumns", "tb-viewcolumns", "Sütun görünümü", true),
+    ("more", "tb-more", "Diğer", false),
+    ("filter", "tb-filter", "Filtrele", false),
+    ("sort", "tb-sort", "Sırala ve gruplandır", false),
+    ("view", "tb-view", "Görünüm", false),
+    ("preview", "tb-preview", "Önizleme paneli", false),
+    ("settings", "tb-settings", "Ayarlar", true),
+];
+
+/// Whether a toolbar button is there only when asked for.
+pub(crate) fn toolbar_optional(key: &str) -> bool {
+    TOOLBAR_BUTTONS.iter().any(|b| b.0 == key && b.3)
+}
+
+/// A toolbar button's name.
+pub(crate) fn toolbar_label(key: &str) -> Option<&'static str> {
+    // (View's button: "Görünüm" is "Appearance" in English, which is also a category of Settings; design 2.3)
+    if key == "view" {
+        return Some(crate::i18n::tx("Görünüm", "View"));
+    }
+    TOOLBAR_BUTTONS.iter().find(|b| b.0 == key).map(|b| crate::i18n::t(b.2))
+}
+
 /// The picture a toolbar button has on the bar, by its key (Settings › Toolbar buttons lists them with it).
-fn toolbar_icon_of(key: &str) -> L {
+pub(crate) fn toolbar_icon_of(key: &str) -> L {
     match key {
         "new" => L::CirclePlus,
         "newfolder" => L::FolderPlus,
@@ -1986,7 +2252,7 @@ fn toolbar_icon_of(key: &str) -> L {
 pub(crate) fn section(p: &Palette, title: &str) -> AnyElement {
     // (the sub-page's own title says it already)
     if CURRENT_PART.with(|c| c.get()).is_some_and(|sub| heading_repeats(title, crate::i18n::t(nav::info(sub).shown_name()))) {
-        return div().into_any_element();
+        return crate::settings_groups::heading(div().into_any_element());
     }
     group_heading(p, title)
 }
@@ -1994,7 +2260,10 @@ pub(crate) fn section(p: &Palette, title: &str) -> AnyElement {
 /// A group's heading, drawn whatever the page is called ([`section`] leaves out one that repeats the page's name).
 fn group_heading(p: &Palette, title: &str) -> AnyElement {
     if crate::settings_panes::flat() {
-        return shell(p).px(space::LG).pt(space::MD).pb(space::XS).child(typography::LABEL.apply(div()).text_color(p.text_secondary).child(title.to_string())).into_any_element();
+        if crate::settings_groups::arranged(sub_now()) {
+            return crate::settings_groups::heading(div().into_any_element());
+        }
+        return shell(p).px(px(crate::settings_panes::INSET)).pt(space::MD).pb(space::XS).child(typography::LABEL.apply(div()).text_color(p.text_secondary).child(title.to_string())).into_any_element();
     }
     typography::LABEL.apply(div()).pt_5().pb(space::XS).text_color(p.text).child(title.to_string()).into_any_element()
 }
@@ -2016,67 +2285,86 @@ fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&s
 
 // ---------------------------------------------------------------- page
 
-/// The panes of a category's page: each of its sub-pages as one, in two columns where there is room. Only the open ones are made.
-fn category_panes(cat: Cat, p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
+/// A category's page: its sections one under the other in one list, each with a button that leads to it.
+struct CategoryPage {
+    sections: Vec<crate::settings_jump::Section>,
+    list: Vec<AnyElement>,
+}
+
+/// Whether a sub-page folds: a long list or a shop window, which would push the settings after it far down, and the add-ons' own
+/// pages (Ferry's shows this PC to everyone while it is open: `ferry::page_seen`).
+fn folds(info: &nav::SubInfo) -> bool {
+    info.wide || info.cat == Cat::Addons
+}
+
+/// Opens a page that folds and scrolls to it.
+pub(crate) fn unfold_and_aim(sub: Sub) {
+    FIND.with(|f| *f.borrow_mut() = None);
+    AIM.with(|a| a.set(Some(sub)));
+}
+
+fn category_page(cat: Cat, p: &Palette, s: &Settings, scroll: &ScrollHandle, cx: &mut App) -> CategoryPage {
+    use crate::settings_jump::{Section, mark};
     use crate::settings_panes as panes;
     let all = nav::subs(cat);
     let aim = AIM.with(|a| a.get()).and_then(|sub| all.iter().copied().find(|i| i.sub == sub));
-    if let Some(info) = aim {
+    if let Some(info) = aim.filter(|i| folds(i)) {
         panes::unfold(info.key(), info.starts_open);
     }
     let width = content_width(cx);
-    let two = width >= panes::TWO_COLUMNS_FROM;
-    let column = if two { (width - panes::COLUMN_GAP) / 2. } else { width };
     // (the choice cards in a pane share its width, `set_page_width` takes a page's margins off)
-    crate::settings_cards::set_page_width(if width <= 0. { 0. } else { column + PAGE_MARGINS });
-    let open: Vec<Sub> = all.iter().filter(|i| panes::is_open(i.key(), i.starts_open)).map(|i| i.sub).collect();
+    // (106: what that takes off, of which a page's rows have their inset only)
+    crate::settings_cards::set_page_width(if width <= 0. { 0. } else { width + 106. - 2. * panes::INSET });
+    let open: Vec<Sub> = all.iter().filter(|i| !folds(i) || panes::is_open(i.key(), i.starts_open)).map(|i| i.sub).collect();
     let mut changed = crate::settings_changed::changed_now(s);
     changed.retain(|c| nav::cat_of(c.sub) == cat);
+    crate::settings_try::start_page();
     let mut rows = panes::in_pane(changed, || build_subs(&open, p, s, cx));
-    // (Ferry's pane on screen shows this PC to everyone while it is open: `render`)
-    let mut pane = |info: &'static nav::SubInfo| -> AnyElement {
+    for info in all.iter().filter(|i| open.contains(&i.sub)) {
         let mut mine = Vec::new();
-        if open.contains(&info.sub) {
-            // (where the page's settings stood before, for one version, design 4.14, M31)
-            if let Some(line) = crate::settings_spec::moved_line(info.sub) {
-                mine.push(typography::CAPTION.apply(div()).px(space::LG).py(space::SM).text_color(p.text_secondary).child(line).into_any_element());
-            }
-            mine.extend(rows.remove(&info.sub).unwrap_or_default());
-            mine.extend(related_links(p, info));
+        // (where the page's settings stood before, for one version, design 4.14, M31)
+        // (not on a page with sections of its own order: the line would stand between settings it is not about)
+        if let Some(line) = crate::settings_spec::moved_line(info.sub).filter(|_| !crate::settings_groups::arranged(info.sub)) {
+            mine.push(typography::CAPTION.apply(div()).px(px(crate::settings_panes::INSET)).pb(space::SM).text_color(p.text_secondary).child(line).into_any_element());
         }
-        let mark = experimental_sub(info.sub).then(|| experimental_pill(p).into_any_element());
-        let first = all.first().is_some_and(|f| f.sub == info.sub);
-        panes::page_pane(info.key(), p, info.icon, crate::i18n::t(info.shown_name()).into(), mark, info.starts_open, mine)
-            .relative()
-            // (not before the pane's width is known: the columns move everything once it is)
-            .when(width > 0. && aim.is_some_and(|a| a.sub == info.sub), |d| d.child(aim_here(first)))
-            .into_any_element()
-    };
-    let mut preview = crate::settings_preview::preview(cat, p, s, cx);
-    if !two {
-        let mut out: Vec<AnyElement> = all.iter().map(|&info| pane(info)).collect();
-        out.extend(preview);
-        return out;
+        mine.extend(rows.remove(&info.sub).unwrap_or_default());
+        mine.extend(related_links(p, info));
+        rows.insert(info.sub, mine);
     }
-    nav::blocks(&all, if preview.is_some() { PREVIEW_ROWS } else { 0 }, |i| open.contains(&i.sub))
-        .into_iter()
-        .map(|block| match block {
-            nav::Block::Wide(info) => pane(info),
-            nav::Block::Columns(left, right) if right.is_empty() && preview.is_none() => {
-                // (a page of one pane: no empty half beside it)
-                v_flex().w_full().gap(space::MD).children(left.into_iter().map(&mut pane)).into_any_element()
+    let aim_for = |sub: Sub, first: bool| (width > 0. && aim.is_some_and(|a| a.sub == sub)).then(|| aim_here(first));
+    let mut sections = Vec::new();
+    let mut list = Vec::new();
+    if let Some(groups) = crate::settings_groups::of(cat) {
+        let made = all.iter().map(|i| (i.sub, rows.remove(&i.sub).unwrap_or_default())).collect();
+        let mut aimed = HashSet::new();
+        for (i, (group, rows)) in groups.iter().zip(crate::settings_groups::Rows::new(made).arrange(p, groups)).enumerate() {
+            if rows.is_empty() {
+                continue;
             }
-            nav::Block::Columns(left, right) => {
-                let left = left.into_iter().map(&mut pane).collect();
-                let right = preview.take().into_iter().chain(right.into_iter().map(&mut pane)).collect();
-                panes::columns(width, 0.5, left, right)
+            let name: SharedString = crate::i18n::t(group.name).into();
+            sections.push(Section { key: group.key, name: name.clone(), icon: group.icon, sub: group.sub, folds: false });
+            // (a link to a page leads to the first section of it)
+            let aim = aimed.insert(group.sub).then(|| aim_for(group.sub, i == 0)).flatten();
+            if !list.is_empty() {
+                list.push(panes::divider(p));
             }
-        })
-        .collect()
+            list.push(panes::section(p, group.icon, name, None, rows).relative().child(mark(group.key, scroll)).children(aim).into_any_element());
+        }
+        return CategoryPage { sections, list };
+    }
+    for (i, info) in all.iter().enumerate() {
+        let name: SharedString = crate::i18n::t(info.shown_name()).into();
+        let pill = experimental_sub(info.sub).then(|| experimental_pill(p).into_any_element());
+        let mine = rows.remove(&info.sub).unwrap_or_default();
+        let section = if folds(info) { panes::page_pane(info.key(), p, info.icon, name.clone(), pill, info.starts_open, mine) } else { panes::section(p, info.icon, name.clone(), pill, mine) };
+        if i > 0 {
+            list.push(panes::divider(p));
+        }
+        list.push(section.relative().child(mark(info.key(), scroll)).children(aim_for(info.sub, i == 0)).into_any_element());
+        sections.push(Section { key: info.key(), name, icon: info.icon, sub: info.sub, folds: folds(info) });
+    }
+    CategoryPage { sections, list }
 }
-
-/// How tall the preview is, in rows, for the columns' balance.
-const PREVIEW_ROWS: usize = 6;
 
 /// Scrolls the page to the pane it stands in, at its first paint (`first`: to the page's top, its title with it). A row that was
 /// picked scrolls there itself.
@@ -2089,7 +2377,7 @@ fn aim_here(first: bool) -> AnyElement {
             }
             if let Some(scroll) = PAGE_SCROLL.with(|s| s.borrow().clone()) {
                 let (view, offset) = (scroll.bounds(), scroll.offset());
-                let y = if first { px(0.) } else { (offset.y - (bounds.top() - view.top() - px(24.))).min(px(0.)) };
+                let y = if first { px(0.) } else { (offset.y - (bounds.top() - view.top() - px(4.))).min(px(0.)) };
                 scroll.set_offset(point(offset.x, y));
                 window.refresh();
             }
@@ -2282,6 +2570,10 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     }
     let cat_name = nav::CATS.iter().find(|c| c.0 == at.cat).map(|c| crate::i18n::t(c.2)).unwrap_or_default();
     let mut title_tools: Vec<AnyElement> = Vec::new();
+    // (over the list and beside it: what does not scroll with it)
+    let mut jump: Option<AnyElement> = None;
+    let mut preview: Option<AnyElement> = None;
+    let (list_w, side_w) = page_columns(page_width(cx), at.cat, preview_on(at.cat, cx));
     let (title, body): (String, Vec<AnyElement>) = if page_shown {
         let mut body = Vec::new();
         if at.sub == Some(Sub::Overview) {
@@ -2297,7 +2589,26 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
             // down, issue 6083)
             title_tools.extend(crate::settings_changed::page_chip(p, &s, &crate::look::config::get(cx).clone(), at.cat, false));
             title_tools.push(icon_button("reset-page", p, L::RotateCcw, t!("Bu sayfayı varsayılanlara döndür"), move |window, cx| confirm_reset(at.cat, window, cx)));
-            body.extend(category_panes(at.cat, p, &s, cx));
+            let page = category_page(at.cat, p, &s, scroll, cx);
+            let height = f32::from(window.viewport_size().height);
+            // (over the list in a narrow window, unless that would leave the list no room)
+            let room = page_width(cx) >= PREVIEW_BESIDE_FROM || height >= 640.;
+            if crate::settings_preview::has(at.cat) && room {
+                let hidden = s.settings_preview_hidden;
+                let (icon, tip) = if hidden { (L::PanelRight, t!("Önizlemeyi göster")) } else { (L::PanelRightClose, t!("Önizlemeyi gizle")) };
+                title_tools.insert(title_tools.len() - 1, icon_button("toggle-preview", p, icon, tip, move |_, cx| settings::update(cx, |s| s.settings_preview_hidden = !hidden)));
+            }
+            if preview_on(at.cat, cx) && room {
+                let room = if side_w > 0. { (side_w * 1.25).min(if ui(cx).side_h > 0. { ui(cx).side_h - PREVIEW_WORDS_H } else { height - 360. }).max(200.) } else { (height * 0.26).min(240.) };
+                let drawn_for = if matches!(at.cat, Cat::Tabs | Cat::Files) { 560. } else { 420. };
+                crate::settings_live::set_zoom((side_w / drawn_for).clamp(1., if drawn_for > 500. { 1.4 } else { 1.8 }));
+                let part = crate::settings_jump::active(&page.sections, scroll).and_then(|key| page.sections.iter().find(|s| s.key == key)).map(|s| crate::settings_live::Part { key: s.key, sub: s.sub });
+                preview = crate::settings_preview::preview(at.cat, part, p, &s, room);
+            }
+            if page.sections.len() > 1 {
+                jump = Some(crate::settings_jump::bar(p, &page.sections, scroll));
+            }
+            body.extend(page.list);
         }
         (cat_name.to_string(), body)
     } else {
@@ -2354,70 +2665,106 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
             .size_full(),
         )
         .child(nav)
-        .child(
+        .child({
+            let title_row = h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .pb(space::SM)
+                .child(typography::TITLE.apply(div()).min_w_0().when(crate::i18n::active().is_rtl(), |d| d.flex()).child(title))
+                .child(h_flex().flex_shrink_0().gap_2().items_center().children(title_tools));
+            let (over, inside) = if paned { (Some(title_row), None) } else { (None, Some(title_row)) };
+            let beside = side_w > 0. && preview.is_some();
+            let (side, top) = if beside { (preview, None) } else { (None, preview) };
+            let scroll_seen = scroll.clone();
             // the page scrolls with a scrollbar over its right edge (issue 86: on Windows 10 nothing showed there was more below)
-            div()
+            let list = div()
                 .relative()
-                .flex_1()
                 .min_w_0()
                 .h_full()
+                .map(|d| if beside && list_w > 0. { d.w(px(list_w + PAGE_MARGINS / 2. + 12.)).flex_shrink_0() } else { d.flex_1() })
                 .child(
-                    {
-                        let scroll_seen = scroll.clone();
-                        div().id("settings-page").size_full().overflow_y_scroll().track_scroll(scroll).child(
-                            v_flex()
-                                .relative()
-                                .w_full()
-                                .max_w(px(PAGE_MAX_W))
-                                .px_6()
-                                .pt_5()
-                                .pb_8()
-                                .when(!paned, |d| d.gap_2())
-                                .when(paned, |d| d.gap(space::MD))
-                                // Close any open dropdown popup if the page scrolls (wheel, scrollbar drag, or keyboard),
-                                // even when the trigger scrolled completely out of view.
-                                .child(
-                                    canvas(
-                                        move |_, window, cx| {
-                                            let y = f32::from(scroll_seen.offset().y);
-                                            let moved = SETTINGS_SCROLL_Y.with(|c| {
-                                                let prev = c.get();
-                                                c.set(Some(y));
-                                                prev.is_some_and(|p| (p - y).abs() > 1.0)
-                                            });
-                                            if moved {
-                                                crate::select_box::close_open_for(window.window_handle(), cx);
-                                            }
-                                        },
-                                        |_, _, _, _| {},
-                                    )
-                                    .absolute()
-                                    .top_0()
-                                    .left_0()
-                                    .size_full(),
+                    div().id("settings-page").size_full().overflow_y_scroll().track_scroll(scroll).child(
+                        v_flex()
+                            .relative()
+                            .w_full()
+                            .max_w(px(page_max(at.cat)))
+                            .pl_6()
+                            .pr(px(if beside { 12. } else { 24. }))
+                            .pb_8()
+                            .when(!paned, |d| d.pt_5().gap_2())
+                            .when(paned, |d| d.gap(px(24.)))
+                            // Close any open dropdown popup if the page scrolls (wheel, scrollbar drag, or keyboard),
+                            // even when the trigger scrolled completely out of view.
+                            .child(
+                                canvas(
+                                    move |_, window, cx| {
+                                        let y = f32::from(scroll_seen.offset().y);
+                                        let moved = SETTINGS_SCROLL_Y.with(|c| {
+                                            let prev = c.get();
+                                            c.set(Some(y));
+                                            prev.is_some_and(|p| (p - y).abs() > 1.0)
+                                        });
+                                        if moved {
+                                            crate::select_box::close_open_for(window.window_handle(), cx);
+                                        }
+                                    },
+                                    |_, _, _, _| {},
                                 )
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .min_w_0()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_3()
-                                        .pb(space::SM)
-                                        .child(typography::TITLE.apply(div()).min_w_0().when(crate::i18n::active().is_rtl(), |d| d.flex()).child(title))
-                                        .child(h_flex().flex_shrink_0().gap_2().items_center().children(title_tools)),
-                                )
-                                .children(body),
-                        )
-                    },
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full(),
+                            )
+                            .children(inside)
+                            .children(body.into_iter().map(|row| div().w_full().when(paned && list_w > 0., |d| d.max_w(px(list_w))).child(row))),
+                    ),
                 )
                 .child(
                     // Always drawn while the page is longer than the window (issue 3175: "show a scroll bar at the right side"): the
                     // lists show theirs only while scrolling, as Windows does, but a settings page that is only a wheel turn away
                     // from more settings should show that there is more
                     Scrollbar::vertical("settings-scrollbar", scroll, ScrollbarMode::Always),
-                ),
-        )
+                );
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .when(paned, |d| {
+                    d.child(v_flex().w_full().max_w(px(page_max(at.cat))).flex_shrink_0().px_6().pt_5().pb(space::MD).gap(space::XS).children(over.map(|t| t.pl(px(crate::settings_panes::INSET)))).children(jump).child(div().pt(space::XS).child(crate::settings_panes::divider(p))).children(top.map(|t| div().w_full().pt(space::SM).child(t))))
+                })
+                .child(
+                    h_flex().w_full().flex_1().min_h_0().items_start().child(list).children(side.map(|side| {
+                        div()
+                            .relative()
+                            .w(px(side_w))
+                            .h_full()
+                            .flex_shrink_0()
+                            // (measured: the buttons over it take one row or two)
+                            .child(
+                                canvas(
+                                    move |bounds, _, cx| {
+                                        let h = f32::from(bounds.size.height);
+                                        if (ui(cx).side_h - h).abs() > 0.5 {
+                                            ui(cx).side_h = h;
+                                            cx.defer(|cx| cx.refresh_windows());
+                                        }
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full(),
+                            )
+                            .child(div().id("settings-preview").size_full().overflow_y_scroll().child(side))
+                    })),
+                )
+        })
+        // (heard after the rows: the pointer is over none of them)
+        .on_mouse_move(|_, window, cx| crate::settings_try::moved(window, cx))
         .into_any_element()
 }
 
@@ -2462,10 +2809,8 @@ fn related_links(p: &Palette, info: &nav::SubInfo) -> Option<AnyElement> {
             .flex_wrap()
             .gap_x(space::MD)
             .gap_y(space::XS)
-            .px(space::LG)
+            .px(px(crate::settings_panes::INSET))
             .py(space::SM)
-            .border_t_1()
-            .border_color(crate::settings_panes::line(p))
             .child(typography::CAPTION.apply(div()).text_color(p.text_secondary).child(t!("İlgili ayarlar")))
             .children(links.into_iter().enumerate().map(|(i, (to, title))| {
                 let shown = crate::i18n::t(title);
@@ -3512,18 +3857,17 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("İşaretçi çift bölmeli bir sekmenin üzerindeyken, başlıkta görünmeyen bölmenin klasörü sekmenin altında açılan bir kartta yazar")),
         sw("dual-tab-card", p, s.dual_pane_tab_card, |s, v| s.dual_pane_tab_card = v),
     ));
-    v.push(card(
+    v.push(picture_card(
         p,
         L::SquareSplitHorizontal,
         t!("Bölmeler"),
         None,
-        dropdown(
-            "dual-dir",
-            p,
-            s.dual_pane_vertical,
-            vec![(true, t!("Yan yana").into()), (false, t!("Alt alta").into())],
-            |s, v| s.dual_pane_vertical = v,
-        ),
+        "dual-dir",
+        s.dual_pane_vertical,
+        vec![(true, t!("Yan yana").into()), (false, t!("Alt alta").into())],
+        crate::settings_cards::panes_drawing,
+        "dual_pane_vertical",
+        |s, v| s.dual_pane_vertical = v,
     ));
 
     // Right-click menu (design 1.6, M23): groups by what a person wants to change. The rows stood in the order they were added,
@@ -4975,24 +5319,23 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             None,
             sw("tab-terminal", p, s.tab_terminal_button, |s, v| s.tab_terminal_button = v),
         )),
-        (ag(AppearanceGroup::Tabs), card(
+        (ag(AppearanceGroup::Tabs), picture_card(
             p,
             L::AppWindow,
             t!("Etkin olmayan sekmeler"),
             None,
-            dropdown(
-                "inactive-tab-style",
-                p,
-                s.inactive_tab_style,
-                vec![
-                    (InactiveTabStyle::Off, t!("Kapalı").into()),
-                    (InactiveTabStyle::Dividers, t!("Ayırıcı çizgiler").into()),
-                    (InactiveTabStyle::ThickDividers, t!("Kalın ayırıcılar").into()),
-                    (InactiveTabStyle::Outlines, t!("İnce çerçeve").into()),
-                    (InactiveTabStyle::Pills, t!("Yumuşak dolgu").into()),
-                ],
-                |s, v| s.inactive_tab_style = v,
-            ),
+            "inactive-tab-style",
+            s.inactive_tab_style,
+            vec![
+                (InactiveTabStyle::Off, t!("Kapalı").into()),
+                (InactiveTabStyle::Dividers, t!("Ayırıcı çizgiler").into()),
+                (InactiveTabStyle::ThickDividers, t!("Kalın ayırıcılar").into()),
+                (InactiveTabStyle::Outlines, t!("İnce çerçeve").into()),
+                (InactiveTabStyle::Pills, t!("Yumuşak dolgu").into()),
+            ],
+            crate::settings_cards::tab_style_drawing,
+            "inactive_tab_style",
+            |s, v| s.inactive_tab_style = v,
         )),
         // (the collapsed column's row was left out, at the end of the group, while vertical tabs were off)
         (ag(AppearanceGroup::Tabs), {
@@ -5141,23 +5484,22 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             Some(t!("Ayrıntılar, Liste ve Sütunlar görünümlerinde satırların biri açık biri koyu olur, yan yana satırlar daha kolay ayırt edilir.")),
             sw("alternating-rows", p, s.alternating_rows, |s, v| s.alternating_rows = v),
         )),
-        (ag(AppearanceGroup::Files), card(
+        (ag(AppearanceGroup::Files), picture_card(
             p,
             L::Rows3,
             t!("Kılavuz çizgileri"),
             Some(t!("Ayrıntılar görünümünde satırların ve sütunların arasına ince çizgiler çizer. Her klasörde geçerlidir.")),
-            dropdown(
-                "grid-lines",
-                p,
-                s.grid_lines,
-                vec![
-                    (crate::settings::GridLines::Off, t!("Yok").into()),
-                    (crate::settings::GridLines::Horizontal, t!("Yatay").into()),
-                    (crate::settings::GridLines::Vertical, t!("Dikey").into()),
-                    (crate::settings::GridLines::Both, t!("İkisi de").into()),
-                ],
-                |s, v| s.grid_lines = v,
-            ),
+            "grid-lines",
+            s.grid_lines,
+            vec![
+                (crate::settings::GridLines::Off, t!("Yok").into()),
+                (crate::settings::GridLines::Horizontal, t!("Yatay").into()),
+                (crate::settings::GridLines::Vertical, t!("Dikey").into()),
+                (crate::settings::GridLines::Both, t!("İkisi de").into()),
+            ],
+            crate::settings_cards::grid_lines_drawing,
+            "grid_lines",
+            |s, v| s.grid_lines = v,
         )),
         (ag(AppearanceGroup::Files), card(
             p,
@@ -5811,50 +6153,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         None,
         move || {
             use crate::toolbar_layout::{Look, SEP};
-            // (key, id, label, off unless asked for)
-            const BUTTONS: [(&str, &str, &str, bool); 40] = [
-                ("new", "tb-new", "Yeni", false),
-                ("newfolder", "tb-newfolder", "Yeni klasör", true),
-                ("cut", "tb-cut", "Kes", false),
-                ("copy", "tb-copy", "Kopyala", false),
-                ("paste", "tb-paste", "Yapıştır", false),
-                ("rename", "tb-rename", "Yeniden adlandır", false),
-                ("share", "tb-share", "Paylaş", false),
-                ("ferry", "tb-ferry", "Ferry ile gönder", true),
-                ("rotateleft", "tb-rotateleft", "Sola döndür", true),
-                ("rotateright", "tb-rotateright", "Sağa döndür", true),
-                ("delete", "tb-delete", "Sil", false),
-                ("props", "tb-props", "Özellikler", false),
-                ("edit", "tb-edit", "Metin düzenleyicide düzenle", true),
-                ("terminal", "tb-terminal", "Terminalde aç", true),
-                ("terminaladmin", "tb-terminaladmin", "Terminalde yönetici olarak aç", true),
-                ("hidden", "tb-hidden", "Gizli öğeleri göster/gizle", true),
-                ("extensions", "tb-extensions", "Dosya uzantıları", true),
-                ("dual", "tb-dual", "Çift panel", true),
-                ("shelf", "tb-shelf", "Raf", true),
-                ("refresh", "tb-refresh", "Yenile", true),
-                ("undo", "tb-undo", "Geri al", true),
-                ("redo", "tb-redo", "Yinele", true),
-                ("selectall", "tb-selectall", "Tümünü seç", true),
-                ("selectnone", "tb-selectnone", "Hiçbirini seçme", true),
-                ("invertsel", "tb-invertsel", "Seçimi tersine çevir", true),
-                ("selectsame", "tb-selectsame", "Aynı türdekileri seç", true),
-                ("compress", "tb-compress", "Sıkıştır", true),
-                ("extract", "tb-extract", "Çıkar", true),
-                ("viewdetails", "tb-viewdetails", "Ayrıntılar görünümü", true),
-                ("viewlist", "tb-viewlist", "Liste görünümü", true),
-                ("viewcards", "tb-viewcards", "Kart görünümü", true),
-                ("viewgrid", "tb-viewgrid", "Izgara görünümü", true),
-                ("viewphotos", "tb-viewphotos", "Fotoğraf görünümü", true),
-                ("viewcolumns", "tb-viewcolumns", "Sütun görünümü", true),
-                ("more", "tb-more", "Diğer", false),
-                ("filter", "tb-filter", "Filtrele", false),
-                ("sort", "tb-sort", "Sırala ve gruplandır", false),
-                ("view", "tb-view", "Görünüm", false),
-                ("preview", "tb-preview", "Önizleme paneli", false),
-                ("settings", "tb-settings", "Ayarlar", true),
-            ];
-            let button_of = |key: &str| BUTTONS.iter().find(|b| b.0 == key).copied();
+            let button_of = |key: &str| TOOLBAR_BUTTONS.iter().find(|b| b.0 == key).copied();
             let shown_switch = |key: &'static str, id: &'static str, optional: bool| {
                 let shown = if optional { bar_extra.iter().any(|k| k == key) } else { !bar_hidden.iter().any(|k| k == key) };
                 switch(id, &pp, shown, move |_, cx| {
@@ -5905,27 +6204,26 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 &pp,
                 t!("Simge boyutu"),
                 None,
-                crate::select_box::select_box_h(
+                dropdown(
                     "tb-icon-size",
                     &pp,
-                    match icon_size {
-                        settings::ToolbarIconSize::Small => t!("Küçük"),
-                        settings::ToolbarIconSize::Medium => t!("Orta boy"),
-                        settings::ToolbarIconSize::Large => t!("Büyük"),
-                    },
-                    32.,
-                    move |_| {
-                        [(settings::ToolbarIconSize::Small, t!("Küçük")), (settings::ToolbarIconSize::Medium, t!("Orta boy")), (settings::ToolbarIconSize::Large, t!("Büyük"))]
-                            .into_iter()
-                            .map(|(v, l)| Choice::new(l, v == icon_size, move |_, cx| settings::update(cx, |s| s.toolbar_icon_size = v)))
-                            .collect()
-                    },
+                    icon_size,
+                    vec![
+                        (settings::ToolbarIconSize::Small, t!("Küçük").to_string()),
+                        (settings::ToolbarIconSize::Medium, t!("Orta boy").to_string()),
+                        (settings::ToolbarIconSize::Large, t!("Büyük").to_string()),
+                    ],
+                    |s, v| s.toolbar_icon_size = v,
                 ),
             ));
+            let chips = crate::settings_panes::flat();
+            if chips {
+                rows.push(crate::settings_toolbar::editor(&pp, s));
+            }
             // (Windows' own pictures and the pictures in the accent colour are with their kind now: Window › Windows' own icons and
             // the accent colour of Theme and colours, M22)
             // the left group in its order, lines included
-            for (i, name) in bar_order.iter().enumerate() {
+            for (i, name) in bar_order.iter().enumerate().filter(|_| !chips) {
                 // where the right side begins: what is under it stands at the right of the bar (issue 405)
                 if name == crate::toolbar_layout::GAP {
                     rows.push(sub(&pp, t!("Sağ taraf"), Some(t!("Altındaki düğmeler araç çubuğunun sağında durur")), arrows(i).into_any_element()));
@@ -5943,7 +6241,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             }
             // the right group: shown or not, the look of Sort and View, and its order (issue 405)
             let right = crate::toolbar_layout::right_order(&s.toolbar_right_order, explorer);
-            for (i, key) in right.iter().enumerate() {
+            for (i, key) in right.iter().enumerate().filter(|_| !chips) {
                 let Some((key, id, label, optional)) = button_of(key) else { continue };
                 let (up, down) = (right.clone(), right.clone());
                 let set_right = |o: Vec<String>, cx: &mut App| settings::update(cx, move |s| s.toolbar_right_order = o);
@@ -5989,20 +6287,22 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 }),
             ));
             rows.push(more_hidden_row(&pp, &bar_hidden));
-            let with_line = bar_order.clone();
-            rows.push(sub(
-                &pp,
-                t!("Ayırıcı"),
-                None,
-                h_flex()
-                    .gap_2()
-                    .child(button("tb-add-sep", &pp, t!("Ayırıcı ekle"), move |_, cx| set_order(crate::toolbar_layout::with_line(&with_line), cx)))
-                    .child(button("tb-reset-order", &pp, t!("Varsayılan sıra"), |_, cx| settings::update(cx, |s| {
-                        s.toolbar_order.clear();
-                        s.toolbar_right_order.clear();
-                    })))
-                    .into_any_element(),
-            ));
+            if !chips {
+                let with_line = bar_order.clone();
+                rows.push(sub(
+                    &pp,
+                    t!("Ayırıcı"),
+                    None,
+                    h_flex()
+                        .gap_2()
+                        .child(button("tb-add-sep", &pp, t!("Ayırıcı ekle"), move |_, cx| set_order(crate::toolbar_layout::with_line(&with_line), cx)))
+                        .child(button("tb-reset-order", &pp, t!("Varsayılan sıra"), |_, cx| settings::update(cx, |s| {
+                            s.toolbar_order.clear();
+                            s.toolbar_right_order.clear();
+                        })))
+                        .into_any_element(),
+                ));
+            }
             rows.extend(commands.into_iter().enumerate().map(|(i, command)| {
                 crate::settings_panes::show_text(true);
                 sub(&pp, command.name(), Some(&command.program), crate::quick_commands::controls(i, command.clone(), &pp).into_any_element())
@@ -6883,20 +7183,10 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         L::ListFilter,
         t!("Klasörde yazınca"),
         Some(t!("Arama kutusunda yazılanlar bu klasörü süzer, Enter alt klasörlerde de arar.")),
-        crate::select_box::select_box("type-action", p, typing_label(now), move |cx| {
-            let now = typing(cx.global::<Settings>());
-            [0u8, 1, 3, 2]
-                .into_iter()
-                .map(|n| {
-                    Choice::new(typing_label(n), n == now, move |_, cx| {
-                        settings::update(cx, move |s| {
-                            s.type_to_filter = n == 1 || n == 3;
-                            s.type_to_search = n == 2;
-                            s.filter_arrow_navigation = n == 3;
-                        })
-                    })
-                })
-                .collect()
+        dropdown("type-action", p, now, [0u8, 1, 3, 2].into_iter().map(|n| (n, typing_label(n).to_string())).collect(), |s, n| {
+            s.type_to_filter = n == 1 || n == 3;
+            s.type_to_search = n == 2;
+            s.filter_arrow_navigation = n == 3;
         }),
     ));
     v.push(section(p, t!("Seçim")));

@@ -338,6 +338,11 @@ pub fn hide_names(s: &Settings) -> Vec<String> {
 
 /// Mutates the global settings, applies side effects, saves in the background and refreshes windows.
 pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
+    // (a setting tried for the preview in Settings: made on a copy, nothing is saved or told)
+    if crate::settings_try::trying() {
+        crate::settings_try::on_the_copy(f);
+        return;
+    }
     let old = cx.global::<Settings>().clone();
     cx.update_global::<Settings, _>(|s, _| f(s));
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

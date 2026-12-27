@@ -74,6 +74,7 @@ pub const PRIVATE_KEYS: &[&str] = &[
     // (Settings' own memory: what was changed on this PC and where Settings stood, design 6.8)
     "settings_recent",
     "settings_page",
+    "settings_preview_hidden",
 ];
 
 /// The keys of [`PROGRAM_KEYS`] whose value in `imported` is another than in `current` (missing counts as empty), and those of
@@ -215,6 +216,7 @@ pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx
                 s.recent_removed = old.recent_removed.clone();
                 s.settings_recent = old.settings_recent.clone();
                 s.settings_page = old.settings_page.clone();
+                s.settings_preview_hidden = old.settings_preview_hidden;
 s.recent_hidden = old.recent_hidden.clone();
                 if !take_programs {
                     s.git_path = old.git_path.clone();

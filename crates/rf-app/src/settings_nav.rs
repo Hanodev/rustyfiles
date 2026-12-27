@@ -287,43 +287,6 @@ pub fn subs(cat: Cat) -> Vec<&'static SubInfo> {
     SUBS.iter().filter(|i| i.cat == cat && i.ready && on_this_system(i.sub)).collect()
 }
 
-/// A stretch of a category's page: a pane as wide as the page, or panes in two columns.
-#[derive(Debug, Clone)]
-pub enum Block {
-    Wide(&'static SubInfo),
-    Columns(Vec<&'static SubInfo>, Vec<&'static SubInfo>),
-}
-
-/// How the panes of a page stand, in the order of [`SUBS`]: each goes into the column that is shorter so far. `right_from`: what
-/// stands on top of the first right column already (the preview), in rows. Counted with the panes as they start, so that folding
-/// one never moves another to the other side. A pane as wide as the page takes that width only while `open` says it is unfolded:
-/// its head alone left an empty stretch beside the pane before it.
-pub fn blocks(panes: &[&'static SubInfo], right_from: usize, open: impl Fn(&SubInfo) -> bool) -> Vec<Block> {
-    let mut out: Vec<Block> = Vec::new();
-    let mut tall = (0, right_from);
-    for &info in panes {
-        if info.wide && open(info) {
-            out.push(Block::Wide(info));
-            tall = (0, 0);
-            continue;
-        }
-        if !matches!(out.last(), Some(Block::Columns(..))) {
-            out.push(Block::Columns(Vec::new(), Vec::new()));
-        }
-        let rows = if info.starts_open { 2 + crate::settings_reset::fields_on(info.sub).len() + crate::settings_reset::look_fields_on(info.sub).len() } else { 1 };
-        if let Some(Block::Columns(left, right)) = out.last_mut() {
-            if tall.0 <= tall.1 {
-                left.push(info);
-                tall.0 += rows;
-            } else {
-                right.push(info);
-                tall.1 += rows;
-            }
-        }
-    }
-    out
-}
-
 /// Where Settings stands: a category and a sub-page in it. `sub` is `None` only for a category with no sub-page on this system,
 /// which the list does not show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -729,32 +692,12 @@ mod tests {
         [P::Overview, P::Privacy, P::About, P::AddonInalterm]
     };
 
-    /// Every pane of a category stands on its page once, in the table's order in each column, and each has a key of its own.
+    /// Each section of a category's page has a key of its own.
     #[test]
-    fn a_categorys_page_has_each_of_its_panes_once() {
+    fn no_two_sections_share_a_key() {
         let mut keys = std::collections::HashSet::new();
         for (cat, _, _) in CATS {
             let panes = subs(cat);
-            let at = |i: &SubInfo| panes.iter().position(|x| x.sub == i.sub).unwrap();
-            for unfolded in [false, true] {
-                let mut seen = Vec::new();
-                for block in blocks(&panes, 6, |_| unfolded) {
-                    match block {
-                        Block::Wide(i) => {
-                            assert!(unfolded, "{cat:?}: a folded pane takes the whole width");
-                            seen.push(i.sub);
-                        }
-                        Block::Columns(left, right) => {
-                            for col in [&left, &right] {
-                                assert!(col.windows(2).all(|w| at(w[0]) < at(w[1])), "{cat:?}: a column is out of order");
-                                seen.extend(col.iter().map(|i| i.sub));
-                            }
-                        }
-                    }
-                }
-                assert_eq!(seen.len(), panes.len(), "{cat:?}");
-                assert!(panes.iter().all(|i| seen.contains(&i.sub)), "{cat:?}");
-            }
             assert!(panes.iter().all(|i| keys.insert(i.key())), "{cat:?}: two panes share a key");
             assert!(panes.is_empty() || panes.len() == 1 || panes.iter().any(|i| i.starts_open), "{cat:?} opens on nothing but heads");
         }

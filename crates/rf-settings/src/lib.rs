@@ -2818,6 +2818,9 @@ pub struct Settings {
     /// The address of the Settings page shown last (`dock/look`); empty: Settings opens on the Overview.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub settings_page: String,
+    /// The preview of the Settings pages is put away with the button at their top.
+    #[serde(default)]
+    pub settings_preview_hidden: bool,
 }
 
 /// Settings -> Files: the number after the name of several items renamed to one name with F2 (issue 5754).
@@ -3549,6 +3552,7 @@ impl Default for Settings {
             ferry_auto_accept_trusted: true,
             settings_recent: Vec::new(),
             settings_page: String::new(),
+            settings_preview_hidden: false,
         }
     }
 }

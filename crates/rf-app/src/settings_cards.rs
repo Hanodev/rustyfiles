@@ -27,6 +27,10 @@ use crate::theme::Palette;
 const CARD_MIN_W: f32 = 132.;
 const CARD_MIN_H: f32 = 112.;
 const CARD_GAP: f32 = 8.;
+/// The same for a card with a drawing, and how many stand in a row at most.
+const DRAWING_MIN_W: f32 = 104.;
+const DRAWING_MIN_H: f32 = 78.;
+const DRAWINGS_MAX: usize = 5;
 /// What a card has around its preview at the left and the right: its padding and its border.
 const CARD_PAD: f32 = 7.;
 /// The size the previews are drawn for, a card of the least width; a larger one shows them larger, up to `PREVIEW_MAX_H`.
@@ -121,37 +125,56 @@ pub(crate) struct Card {
 pub(crate) type Preview = Box<dyn FnOnce(View) -> AnyElement>;
 
 /// Cards side by side over the whole row, on more lines on a narrow pane. `enabled: false` draws them without a pick (a row dimmed by what it needs).
-pub(crate) fn cards(id: &'static str, p: &Palette, cards: Vec<Card>, enabled: bool) -> AnyElement {
-    let pp = *p;
-    let cols = card_columns(room(), cards.len());
+pub(crate) fn cards(id: &'static str, p: &Palette, all: Vec<Card>, enabled: bool) -> AnyElement {
+    let cols = card_columns(room(), all.len());
+    lay_out(id, p, all, enabled, cols, View::of(room(), cols), false)
+}
+
+/// Cards with a drawing in lines ([`Pen`]): smaller, and as wide with two choices as with five, so that they line up down the page.
+fn drawings(id: &'static str, p: &Palette, all: Vec<Card>) -> AnyElement {
+    let cols = drawing_columns(room(), all.len());
     let view = View::of(room(), cols);
+    lay_out(id, p, all, true, cols, View { h: Pen::H, k: Pen::H / PREVIEW_H, ..view }, true)
+}
+
+fn drawing_columns(room: f32, n: usize) -> usize {
+    let cols = columns(room, DRAWINGS_MAX, DRAWING_MIN_W);
+    if cols > 2 && n > cols && n % cols == 1 { cols - 1 } else { cols }
+}
+
+fn lay_out(id: &'static str, p: &Palette, cards: Vec<Card>, enabled: bool, cols: usize, view: View, drawn: bool) -> AnyElement {
+    let pp = *p;
     // (a grid: every card is as wide as the others, on the last line too, and as tall as the tallest of its line)
     div()
         .grid()
         .grid_cols(cols as u16)
         .gap(px(CARD_GAP))
         .pl(crate::settings_view::line_room())
-        .pr_4()
+        .pr(px(if crate::settings_panes::flat() { crate::settings_panes::INSET } else { 16. }))
         .pb_4()
         .children(cards.into_iter().enumerate().map(move |(i, c)| {
             let selected = c.selected;
             // (a long name, which three lines may cut in some language, is said whole in the tip when the card has none of its own)
             let tip = c.tip.clone().or_else(|| (c.label.chars().count() > 36).then(|| c.label.clone()));
             let label = c.label.clone();
+            let sub = crate::settings_view::sub_now();
             v_flex()
                 .id((id, i))
                 .relative()
                 .min_w_0()
-                .min_h(px(CARD_MIN_H))
+                .min_h(px(if drawn { DRAWING_MIN_H } else { CARD_MIN_H }))
+                .on_mouse_move(move |_, window, cx| crate::settings_try::over_choice(sub, id, i, window, cx))
                 .p(px(CARD_PAD))
                 .gap_1()
                 .items_center()
                 .rounded(radius::MEDIUM)
-                .when(selected, |d| d.border_2().border_color(pp.accent).bg(pp.accent.opacity(0.10)))
+                .when(drawn, |d| d.bg(pp.hover))
+                .when(selected, |d| d.border_2().border_color(pp.accent))
+                .when(selected && !drawn, |d| d.bg(pp.accent.opacity(0.10)))
                 .when(!selected, |d| d.border_1().border_color(pp.border))
                 .child(div().w_full().h(px(view.h)).flex_shrink_0().child((c.preview)(view)))
                 .child(div().w_full().flex_shrink_0().text_xs().text_center().line_clamp(3).text_ellipsis().child(label.clone()))
-                .when(selected, |d| d.child(check_badge(&pp)))
+                .when(selected && !drawn, |d| d.child(check_badge(&pp)))
                 .when_some(tip, |d, tip| d.tooltip(move |_, cx| rf_ui::tooltip::text(tip.clone(), cx)))
                 .when_some(c.pick.filter(|_| enabled && !selected), |d, pick| {
                     d.cursor_pointer().hover(move |st| st.bg(pp.hover)).on_click(move |_, window, cx| pick(window, cx))
@@ -190,9 +213,36 @@ pub(crate) fn pick_cards<T: Copy + PartialEq + 'static>(
     own: Vec<&'static str>,
     set: impl Fn(&mut Settings, T) + Copy + 'static,
 ) -> AnyElement {
+    let list = choices(id, p, current, options, preview, own, set);
+    v_flex().w_full().child(cards(id, p, list, enabled)).children(note_line(p, id)).into_any_element()
+}
+
+/// [`pick_cards`] with drawings in lines.
+pub(crate) fn pick_drawings<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    p: &Palette,
+    current: T,
+    options: Vec<(T, String)>,
+    drawing: fn(&Palette, View, T) -> AnyElement,
+    own: Vec<&'static str>,
+    set: impl Fn(&mut Settings, T) + Copy + 'static,
+) -> AnyElement {
+    let list = choices(id, p, current, options, drawing, own, set);
+    v_flex().w_full().child(drawings(id, p, list)).children(note_line(p, id)).into_any_element()
+}
+
+fn choices<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    p: &Palette,
+    current: T,
+    options: Vec<(T, String)>,
+    preview: fn(&Palette, View, T) -> AnyElement,
+    own: Vec<&'static str>,
+    set: impl Fn(&mut Settings, T) + Copy + 'static,
+) -> Vec<Card> {
     let own: Rc<[&'static str]> = own.into();
     let pp = *p;
-    let list = options
+    options
         .into_iter()
         .map(|(v, label)| {
             let own = own.clone();
@@ -202,14 +252,14 @@ pub(crate) fn pick_cards<T: Copy + PartialEq + 'static>(
                 preview: Box::new(move |view| preview(&pp, view, v)),
                 selected: v == current,
                 pick: Some(Rc::new(move |window: &mut Window, cx: &mut App| {
+                    crate::settings_try::picked();
                     let before = cx.global::<Settings>().clone();
                     settings::update(cx, |s| set(s, v));
                     note_pick(id, before, &own, window, cx);
                 })),
             }
         })
-        .collect();
-    v_flex().w_full().child(cards(id, p, list, enabled)).children(note_line(p, id)).into_any_element()
+        .collect()
 }
 
 // ---------------------------------------------------------------- previews
@@ -255,6 +305,115 @@ pub(crate) fn theme_preview(p: &Palette, v: View, theme: crate::settings::ThemeP
         ThemePref::Black => h_flex().size_full().child(window(black, white)),
     };
     frame(light, p.border).child(body).into_any_element()
+}
+
+/// A drawing of the window in lines, 96 by 46, in the middle of its card.
+struct Pen {
+    left: f32,
+    k: f32,
+    ink: Hsla,
+    accent: Hsla,
+    all: Vec<AnyElement>,
+}
+
+impl Pen {
+    const W: f32 = 96.;
+    const H: f32 = 46.;
+    const LINE: f32 = 1.5;
+
+    fn new(p: &Palette, v: View) -> Pen {
+        let k = (v.w / Self::W).min(v.h / Self::H);
+        Pen { left: (v.w - Self::W * k) / 2., k, ink: p.text, accent: p.accent, all: Vec::new() }
+    }
+
+    fn at(&self, x: f32, y: f32, w: f32, h: f32) -> gpui::Div {
+        div().absolute().left(px(self.left + x * self.k)).top(px(y * self.k)).w(px(w * self.k)).h(px(h * self.k))
+    }
+
+    fn outline(mut self, x: f32, y: f32, w: f32, h: f32) -> Self {
+        let one = self.at(x, y, w, h).rounded(px(4.)).border(px(Self::LINE)).border_color(self.ink);
+        self.all.push(one.into_any_element());
+        self
+    }
+
+    fn fill(mut self, x: f32, y: f32, w: f32, h: f32, round: f32, color: Hsla) -> Self {
+        let one = self.at(x, y, w, h).rounded(px(round)).bg(color);
+        self.all.push(one.into_any_element());
+        self
+    }
+
+    fn across(mut self, x: f32, y: f32, len: f32) -> Self {
+        let one = self.at(x, y, len, 0.).h(px(Self::LINE)).bg(self.ink);
+        self.all.push(one.into_any_element());
+        self
+    }
+
+    fn down(mut self, x: f32, y: f32, len: f32, thick: f32) -> Self {
+        let one = self.at(x, y, 0., len).w(px(thick)).bg(self.ink);
+        self.all.push(one.into_any_element());
+        self
+    }
+
+    fn done(self) -> AnyElement {
+        div().relative().size_full().children(self.all).into_any_element()
+    }
+}
+
+/// The tabs over the window or in a column at its side.
+pub(crate) fn tabs_place_drawing(p: &Palette, v: View, at_the_side: bool) -> AnyElement {
+    let pen = Pen::new(p, v);
+    let accent = pen.accent;
+    if at_the_side {
+        pen.fill(9., 5., 24., 11., 2., accent).outline(8., 4., 80., 38.).down(34., 4., 38., 1.5).across(8., 16., 26.).across(8., 28., 26.).done()
+    } else {
+        pen.fill(9., 5., 24., 10., 2., accent).outline(8., 4., 80., 38.).across(8., 15., 80.).down(34., 4., 11., 1.5).down(60., 4., 11., 1.5).done()
+    }
+}
+
+/// Inactive tabs: the open tab and two others with what sets them apart.
+pub(crate) fn tab_style_drawing(p: &Palette, v: View, style: crate::settings::InactiveTabStyle) -> AnyElement {
+    use crate::settings::InactiveTabStyle as Style;
+    let mut pen = Pen::new(p, v);
+    let accent = pen.accent;
+    pen = pen.fill(10., 12., 23., 23., 3., accent);
+    for x in [38., 66.] {
+        pen = match style {
+            Style::Off => pen.across(x + 4., 23., 14.),
+            Style::Dividers => pen.across(x + 4., 23., 14.).down(x + 25., 14., 18., 1.),
+            Style::ThickDividers => pen.across(x + 4., 23., 14.).down(x + 24., 14., 18., 4.),
+            Style::Outlines => pen.outline(x, 12., 23., 23.),
+            Style::Pills => pen.fill(x, 15., 23., 14., 7., p.text_secondary.opacity(0.3)).across(x + 6., 22., 11.),
+        };
+    }
+    pen.across(4., 34., 88.).done()
+}
+
+/// Two panes, side by side or one over the other.
+pub(crate) fn panes_drawing(p: &Palette, v: View, side_by_side: bool) -> AnyElement {
+    let pen = Pen::new(p, v).outline(8., 4., 80., 38.);
+    if side_by_side {
+        pen.down(48., 4., 38., 1.5).across(16., 13., 22.).across(16., 21., 16.).across(16., 29., 20.).across(56., 13., 22.).across(56., 21., 14.).across(56., 29., 20.).done()
+    } else {
+        pen.across(8., 23., 80.).across(16., 11., 40.).across(16., 17., 26.).across(16., 30., 44.).across(16., 36., 24.).done()
+    }
+}
+
+/// Grid lines, in the accent colour, over a list.
+pub(crate) fn grid_lines_drawing(p: &Palette, v: View, lines: crate::settings::GridLines) -> AnyElement {
+    use crate::settings::GridLines as Lines;
+    let mut pen = Pen::new(p, v);
+    let (accent, thin) = (pen.accent, Pen::LINE / pen.k);
+    if matches!(lines, Lines::Horizontal | Lines::Both) {
+        pen = pen.fill(9., 16., 78., thin, 0., accent).fill(9., 28.5, 78., thin, 0., accent);
+    }
+    if matches!(lines, Lines::Vertical | Lines::Both) {
+        pen = pen.fill(43., 5., thin, 36., 0., accent).fill(66., 5., thin, 36., 0., accent);
+    }
+    pen = pen.outline(8., 4., 80., 38.);
+    for (y, name) in [(10., 20.), (22., 14.), (34., 18.)] {
+        pen = pen.across(15., y, name).across(49., y, 10.).across(72., y, 8.);
+    }
+    pen.done()
 }
 
 /// Dock style, as `dock_page::style_of` numbers it: three islands, one bar while a window is maximised, always one bar, one island.

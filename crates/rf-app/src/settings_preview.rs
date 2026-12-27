@@ -7,7 +7,7 @@
 //!
 //! In a right-to-left language GPUI mirrors the rows by itself. The Dock's edge is a place on the screen, so it is turned back.
 
-use gpui::{AnyElement, App, Div, Hsla, IntoElement, ParentElement, SharedString, Styled, div, px, relative};
+use gpui::{AnyElement, Div, Hsla, IntoElement, ParentElement, SharedString, Styled, div, relative};
 use rf_core::previewpane::PreviewPos;
 use rf_ui::tokens::{self, space, typography};
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
@@ -17,16 +17,23 @@ use crate::settings_nav::Cat;
 use crate::settings_view::SpaceOpens;
 use crate::t;
 use crate::settings_panes::line;
+use crate::settings_live::px;
 use crate::theme::{self, Palette};
 
-/// The panel for a category, or none where a picture would say nothing.
-pub(crate) fn preview(cat: Cat, p: &Palette, s: &Settings, _cx: &mut App) -> Option<AnyElement> {
+/// Whether a category has a preview.
+pub(crate) fn has(cat: Cat) -> bool {
+    crate::settings_try::follows(cat)
+}
+
+/// The panel for a category, or none where a picture would say nothing. `part`: the section in view, `height`: the picture's most.
+pub(crate) fn preview(cat: Cat, part: Option<crate::settings_live::Part>, p: &Palette, s: &Settings, height: f32) -> Option<AnyElement> {
+    if matches!(cat, Cat::Tabs | Cat::Files) {
+        return part.map(|part| crate::settings_live::preview(part, p, s, height));
+    }
+    // (the setting under the pointer is shown before it is picked)
+    let s = &crate::settings_try::shown(s).0;
     let pictures = match cat {
         Cat::Appearance => vec![window(p, &Shown::of(s), Inside::Files)],
-        Cat::Tabs => vec![
-            captioned(p, t!("Sekmeler, araç çubuğu ve kenar çubuğu"), window(p, &Shown::of(s), Inside::Files)),
-            captioned(p, t!("Çift bölme"), window(p, &Shown::of(s), Inside::TwoPanes)),
-        ],
         Cat::Look => {
             let space = Space::of(s);
             vec![window(p, &Shown::of(s), Inside::Previews(space)), caption(p, space.words())]
@@ -52,7 +59,6 @@ pub(crate) fn preview(cat: Cat, p: &Palette, s: &Settings, _cx: &mut App) -> Opt
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Inside {
     Files,
-    TwoPanes,
     Previews(Space),
 }
 
@@ -125,8 +131,6 @@ struct Shown {
     statusbar: bool,
     pane: Option<PreviewPos>,
     pane_details: bool,
-    side_by_side: bool,
-    split: f32,
 }
 
 /// The height of the line that stands for text at a text size in percent.
@@ -196,9 +200,6 @@ impl Shown {
             statusbar: s.show_statusbar,
             pane: s.preview_open.then_some(s.preview_position),
             pane_details: s.preview_details,
-            side_by_side: s.dual_pane_vertical,
-            // (the divider stops where the real one does; a broken number is the middle)
-            split: if s.dual_pane_split.is_finite() { s.dual_pane_split.clamp(0.15, 0.85) } else { 0.5 },
         }
     }
 }
@@ -253,10 +254,6 @@ fn square(size: f32, color: Hsla) -> Div {
 
 fn caption(p: &Palette, text: impl Into<SharedString>) -> AnyElement {
     typography::CAPTION.apply(div()).min_w_0().whitespace_normal().text_color(p.text_secondary).child(text.into()).into_any_element()
-}
-
-fn captioned(p: &Palette, title: impl Into<SharedString>, picture: AnyElement) -> AnyElement {
-    v_flex().w_full().gap(space::XS).child(picture).child(caption(p, title)).into_any_element()
 }
 
 fn frame(p: &Palette, h: f32) -> Div {
@@ -446,18 +443,10 @@ fn sidebar(p: &Palette, w: &Shown) -> Div {
         .children([0.7, 0.5, 0.85, 0.6, 0.75, 0.55, 0.65].into_iter().enumerate().map(|(i, share)| row(i, share)))
 }
 
-/// The room of the files: the list, two of them, or the list and the preview pane.
+/// The room of the files: the list, or the list and the preview pane.
 fn files(p: &Palette, w: &Shown, inside: Inside) -> AnyElement {
     let room = |across: bool| div().size_full().flex().when(!across, |d| d.flex_col());
     match (inside, w.pane) {
-        (Inside::TwoPanes, _) => {
-            let side = |share: f32| if w.side_by_side { div().w(relative(share)).h_full() } else { div().h(relative(share)).w_full() };
-            let second = if w.side_by_side { side(1. - w.split).border_l_1() } else { side(1. - w.split).border_t_1() };
-            room(w.side_by_side)
-                .child(side(w.split).flex_shrink_0().overflow_hidden().child(list(p, w, true)))
-                .child(second.flex_shrink_0().overflow_hidden().border_color(line(p)).child(list(p, w, false)))
-                .into_any_element()
-        }
         (Inside::Previews(_), Some(at)) => {
             let right = at == PreviewPos::Right;
             let pane = if right { div().w(relative(0.36)).h_full().border_l_1() } else { div().h(relative(0.42)).w_full().border_t_1() };
@@ -638,7 +627,6 @@ mod tests {
             ("show_statusbar", |s| s.show_statusbar = !s.show_statusbar),
             ("preview_open", |s| s.preview_open = !s.preview_open),
             ("preview_details", |s| s.preview_details = !s.preview_details),
-            ("dual_pane_vertical", |s| s.dual_pane_vertical = !s.dual_pane_vertical),
         ];
         let before = shown(|_| ());
         for (name, change) in changes {
@@ -667,12 +655,6 @@ mod tests {
         assert_eq!(big.text, big.sidebar_text);
         let own = shown(|s| (s.text_percent, s.sidebar_text_percent) = (125, 87));
         assert!(own.sidebar_text < own.text);
-    }
-
-    #[test]
-    fn a_broken_split_is_drawn_in_the_middle_and_a_far_one_is_held() {
-        assert_eq!(shown(|s| s.dual_pane_split = f32::NAN).split, 0.5);
-        assert_eq!(shown(|s| s.dual_pane_split = 2.).split, 0.85);
     }
 
     /// As the file list: QuickLook and Seer open with DirectLook off too, and DirectLook off alone opens nothing.

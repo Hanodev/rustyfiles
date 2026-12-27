@@ -1,5 +1,5 @@
 //! The parts every page of Settings is drawn with: a pane that folds, with an icon and a title larger than the settings' names, the
-//! rows in it on one surface with thin lines between them, and the two columns the panes stand in.
+//! rows in it on one surface with thin lines between them, and the two columns of the overview.
 //!
 //! WHY one surface and not a card per setting: with every setting its own card nothing looked grouped, and a theme with see-through
 //! borders left cards that hardly stood out from the page. The lines here are drawn from the text's colour when the theme's own
@@ -18,7 +18,7 @@ use crate::settings_nav::Sub;
 use crate::settings_view::{WORDS_MIN, beside, found_mark};
 use crate::theme::{self, Palette};
 
-/// The width of a page's settings from which the panes stand in two columns.
+/// The width of the overview from which it stands in two columns.
 pub(crate) const TWO_COLUMNS_FROM: f32 = 720.0;
 /// The room between the two columns.
 pub(crate) const COLUMN_GAP: f32 = 16.0;
@@ -36,7 +36,7 @@ thread_local! {
     /// The settings that differ from their defaults, for the reset arrows of the rows being made.
     static CHANGED: RefCell<Vec<Changed>> = const { RefCell::new(Vec::new()) };
     /// What was said about the row that is made next ([`offer_reset`], [`say`], [`show_text`], [`wide_controls`]).
-    static NEXT: RefCell<Next> = const { RefCell::new(Next { offer: None, said: None, show_text: false, wide: false }) };
+    static NEXT: RefCell<Next> = const { RefCell::new(Next { offer: None, said: None, show_text: false, wide: false, trial: None, toggle: None, choices: None }) };
 }
 
 type Offer = (Option<String>, Box<dyn Fn(&mut Window, &mut App)>);
@@ -48,6 +48,22 @@ pub(crate) struct Next {
     said: Option<SharedString>,
     show_text: bool,
     wide: bool,
+    /// What the row's control would do, for the preview.
+    trial: Option<crate::settings_try::Trial>,
+    /// The row's switch: its state and what a click does, for a setting drawn as a chip.
+    toggle: Option<(bool, crate::settings_try::Click)>,
+    /// The id of the row's choices, when they stand side by side.
+    choices: Option<&'static str>,
+}
+
+impl Next {
+    pub(crate) fn toggle(&mut self) -> Option<(bool, crate::settings_try::Click)> {
+        self.toggle.take()
+    }
+
+    pub(crate) fn trial(&mut self) -> crate::settings_try::Trial {
+        self.trial.take().unwrap_or_default()
+    }
 }
 
 /// The settings (Turkish titles) whose text stands under the name instead of behind the info button. One list for every page: a
@@ -182,6 +198,22 @@ pub(crate) fn wide_controls() -> Div {
     h_flex().flex_wrap().gap_2().items_center().when(!flat(), |d| d.justify_end())
 }
 
+/// The next row's switch.
+pub(crate) fn has_switch(on: bool, click: crate::settings_try::Click) {
+    next(|n| {
+        n.trial = Some(crate::settings_try::clicked(on, click.clone()));
+        n.toggle = Some((on, click));
+    });
+}
+
+/// What the next row's control would do, when it can say so itself. `choices`: the id of choices that stand side by side.
+pub(crate) fn can_try(trial: crate::settings_try::Trial, choices: Option<&'static str>) {
+    next(|n| {
+        n.trial = Some(trial);
+        n.choices = choices;
+    });
+}
+
 fn next(set: impl FnOnce(&mut Next)) {
     if flat() {
         NEXT.with(|n| set(&mut n.borrow_mut()));
@@ -263,6 +295,16 @@ pub(crate) fn panel(p: &Palette, rows: Vec<AnyElement>) -> AnyElement {
     surface(p).children(rows.into_iter().enumerate().map(|(i, row)| div().w_full().when(i > 0, |d| d.border_t_1().border_color(line)).child(row))).into_any_element()
 }
 
+/// What a page's rows have at both sides: the row under the pointer is filled that far past its words.
+pub(crate) const INSET: f32 = 10.;
+/// The step to the right of a setting under another one.
+pub(crate) const STEP: f32 = 20.;
+
+/// The line between two sections of a page.
+pub(crate) fn divider(p: &Palette) -> AnyElement {
+    div().h(px(1.)).mx(px(INSET)).bg(line(p)).into_any_element()
+}
+
 /// A pane: its head folds it, and its rows share the surface under the head.
 pub(crate) fn pane(key: &'static str, p: &Palette, icon: L, title: impl Into<SharedString>, starts_open: bool, rows: Vec<AnyElement>) -> AnyElement {
     let mut all = vec![head(key, p, icon, title.into(), None, starts_open)];
@@ -275,10 +317,45 @@ pub(crate) fn pane(key: &'static str, p: &Palette, icon: L, title: impl Into<Sha
 /// [`pane`] for the rows of a page's own functions, which draw the line above themselves (`settings_view::shell`), as some of them
 /// are headings or nothing at all. `mark` stands after the title.
 pub(crate) fn page_pane(key: &'static str, p: &Palette, icon: L, title: SharedString, mark: Option<AnyElement>, starts_open: bool, rows: Vec<AnyElement>) -> Div {
-    surface(p).child(head(key, p, icon, title, mark, starts_open)).when(is_open(key, starts_open), |d| d.children(rows))
+    v_flex().w_full().gap(space::XS).child(fold_head(key, p, icon, title, mark, starts_open).px(px(INSET)).rounded(theme::RADIUS_SM).hover(|s| s.bg(p.hover))).when(is_open(key, starts_open), |d| d.children(rows))
+}
+
+/// A section of a page's list: always open, its name above its rows, on the page itself. WHY no surface and no lines between the
+/// rows: with a box round every section the page read as a stack of panels; now one line between two sections is enough.
+pub(crate) fn section(p: &Palette, icon: L, title: SharedString, mark: Option<AnyElement>, rows: Vec<AnyElement>) -> Div {
+    v_flex()
+        .w_full()
+        .child(
+            h_flex()
+                .px(px(INSET))
+                .pb(space::SM)
+                .gap(space::SM)
+                .items_center()
+                .child(Icon::new(icon).size(icon::MD).text_color(accent_on(p)))
+                .child(typography::LABEL.apply(div()).text_size(TITLE).min_w_0().whitespace_normal().text_color(p.text).child(title))
+                .children(mark),
+        )
+        .children(rows)
+}
+
+/// The name of a few settings of a section, over them.
+pub(crate) fn group_name(p: &Palette, text: impl Into<SharedString>) -> Div {
+    typography::CAPTION.apply(div()).text_color(p.text_secondary).child(text.into())
 }
 
 fn head(key: &'static str, p: &Palette, icon: L, title: SharedString, mark: Option<AnyElement>, starts_open: bool) -> AnyElement {
+    let open = is_open(key, starts_open);
+    fold_head(key, p, icon, title, mark, starts_open)
+        .px(space::LG)
+        .rounded_t(theme::RADIUS)
+        .when(!open, |d| d.rounded_b(theme::RADIUS))
+        .bg(p.pressed)
+        .hover(|s| s.bg(p.selection))
+        .into_any_element()
+}
+
+/// A head that folds what is under it: a click, its chevron and its name.
+fn fold_head(key: &'static str, p: &Palette, icon: L, title: SharedString, mark: Option<AnyElement>, starts_open: bool) -> gpui::Stateful<Div> {
     let open = is_open(key, starts_open);
     h_flex()
         .id(ElementId::Name(format!("pane-{key}").into()))
@@ -287,16 +364,11 @@ fn head(key: &'static str, p: &Palette, icon: L, title: SharedString, mark: Opti
         .aria_expanded(open)
         .w_full()
         .min_h(px(44.))
-        .px(space::LG)
         .py(space::XS)
         .gap(space::SM)
         .items_center()
         .cursor_pointer()
         .tab_index(0)
-        .rounded_t(theme::RADIUS)
-        .when(!open, |d| d.rounded_b(theme::RADIUS))
-        .bg(p.pressed)
-        .hover(|s| s.bg(p.selection))
         .on_click(move |_, window, _| {
             turn(key);
             if !open {
@@ -308,11 +380,10 @@ fn head(key: &'static str, p: &Palette, icon: L, title: SharedString, mark: Opti
         .child(Icon::new(icon).size(icon::MD).text_color(accent_on(p)))
         .child(typography::LABEL.apply(div()).text_size(TITLE).min_w_0().whitespace_normal().text_color(p.text).child(title))
         .children(mark)
-        .into_any_element()
 }
 
 /// The size of a pane's title: larger than a setting's name (`typography::BODY`), smaller than the page's.
-const TITLE: gpui::Rems = rems(1.);
+const TITLE: gpui::Rems = rems(1.0625);
 
 /// One setting in a pane: its name, an info button when it needs explaining, its reset arrow when it is changed, and its control.
 pub(crate) struct Row {
@@ -344,7 +415,12 @@ pub(crate) struct Extra {
 
 pub(crate) fn row_with(p: &Palette, mut r: Row, extra: Extra) -> Div {
     let title = r.title.clone();
-    let next = hold_next();
+    let sub = crate::settings_view::sub_now();
+    let mut next = hold_next();
+    if let Some(id) = next.choices {
+        crate::settings_try::belongs(id, &title);
+    }
+    crate::settings_try::note(sub, &title, next.trial(), r.info.clone());
     let explained = if next.show_text || always_shown(&title) {
         r.info.take()
     } else {
@@ -355,9 +431,10 @@ pub(crate) fn row_with(p: &Palette, mut r: Row, extra: Extra) -> Div {
     let info = r.info.map(|text| info_button(p, r.title.clone(), text));
     let row = h_flex()
         .w_full()
-        .min_h(px(44.))
-        .pl(px(if r.child { 60. - if has_picture { 26. } else { 0. } } else { 40. }))
-        .pr(space::LG)
+        .min_h(px(42.))
+        .pl(px(if r.child && !has_picture { INSET + STEP } else { INSET }))
+        .pr(px(INSET))
+        .rounded(theme::RADIUS_SM)
         .py(space::SM)
         .gap_x(space::MD)
         .gap_y(space::XS)
@@ -368,7 +445,7 @@ pub(crate) fn row_with(p: &Palette, mut r: Row, extra: Extra) -> Div {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(name(p, extra.shown.unwrap_or(r.title), info, extra.after))
+                    .child(name(p, crate::settings_groups::short(sub, &title).map(SharedString::from).or(extra.shown).unwrap_or(r.title), info, extra.after))
                     .children(texts.map(|d| typography::CAPTION.apply(div()).min_w_0().whitespace_normal().text_color(p.text_secondary).child(d))),
             ),
         );
@@ -377,6 +454,12 @@ pub(crate) fn row_with(p: &Palette, mut r: Row, extra: Extra) -> Div {
         row.children(r.reset.map(beside)).child(div().w_full().min_w_0().child(r.control))
     } else {
         row.child(beside(h_flex().max_w_full().gap(space::SM).items_center().children(r.reset).child(r.control).into_any_element()))
+    };
+    let row = if crate::settings_try::follows(crate::settings_nav::cat_of(sub)) {
+        let over = title.clone();
+        row.when(crate::settings_try::is_hot(sub, &title), |d| d.bg(p.hover)).on_mouse_move(move |_, window, cx| crate::settings_try::over(sub, over.clone(), None, window, cx))
+    } else {
+        row
     };
     found_mark(&title, p, row)
 }
