@@ -130,6 +130,10 @@ impl Workspace {
         let name = folder.as_ref().and_then(|p| p.file_name()).map_or_else(|| t!("Yeni proje").to_string(), |n| n.to_string_lossy().into_owned());
         self.keep_project_tabs(cx);
         crate::settings::update(cx, |s| projects::add(s, &name, folder));
+        // (folder views left by a project of this name that is gone are not this one's)
+        if let Some(name) = cx.global::<Settings>().project_open.clone() {
+            crate::layouts::forget_project(&name, cx);
+        }
         // (the tabs that are open go on in the new project)
         self.tabs_project = {
             let s = cx.global::<Settings>();
@@ -154,6 +158,7 @@ impl Workspace {
         // (its tabs are nobody's now: they go to the closed ones, from where Ctrl+Shift+T opens them again)
         self.tabs_project.take_if(|n| n == name);
         crate::settings::update(cx, |s| projects::remove(s, name));
+        crate::layouts::forget_project(name, cx);
         self.show_project_tabs(window, cx);
     }
 
@@ -251,6 +256,9 @@ impl Workspace {
             crate::settings::update(cx, |s| projects::rename(s, &naming.project, &new));
             // (the name box is over the open project, which has the name it was given now)
             let named = cx.global::<Settings>().project_open.clone();
+            if let Some(named) = &named {
+                crate::layouts::rename_project(&naming.project, named, cx);
+            }
             for (ws, _) in self.other_project_windows(cx).into_iter().filter(|(_, n)| *n == naming.project) {
                 ws.update(cx, |ws, _| ws.tabs_project = named.clone());
             }

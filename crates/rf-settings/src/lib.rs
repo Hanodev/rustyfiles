@@ -1347,6 +1347,8 @@ pub struct Settings {
     pub projects_outside_groups: Vec<SidebarGroup>,
     /// Each project has tabs of its own, which change with it (off by default).
     pub projects_keep_tabs: bool,
+    /// A folder's layout and columns changed while a project is open are kept for that project alone (`layouts::project`; off by default).
+    pub projects_keep_views: bool,
     /// The tabs put away for each project, under its name; "" = those outside the projects. The window that shows a project's tabs
     /// writes them here as it writes the session. Not in [`Project`]: a list of open folders is private and is not exported.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -3001,6 +3003,7 @@ impl Default for Settings {
             projects_outside_pinned: None,
             projects_outside_groups: Vec::new(),
             projects_keep_tabs: false,
+            projects_keep_views: false,
             project_tabs: Vec::new(),
             drive_place_icons: Vec::new(),
             home_hidden: Vec::new(),

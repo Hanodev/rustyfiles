@@ -5612,6 +5612,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let groups_on = s.sidebar_groups_on;
     let projects_on = s.projects_on;
     let projects_keep_tabs = s.projects_keep_tabs;
+    let projects_keep_views = s.projects_keep_views;
     let space = s.sidebar_drive_space;
     let bars = s.sidebar_drive_bars;
     let free = s.sidebar_drive_free;
@@ -5666,6 +5667,9 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 })),
                 sub(&pp, t!("Projeler sekmelerini hatırlasın"), Some(t!("Proje değiştirince o projede açık olan sekmeler ve bölmeler geri gelir")), switch("sb-projects-tabs", &pp, projects_keep_tabs, move |_, cx| {
                     settings::update(cx, |s| s.projects_keep_tabs = !projects_keep_tabs)
+                })),
+                sub(&pp, t!("Projeler klasör görünümlerini hatırlasın"), Some(t!("Bir projede değiştirilen düzen, sıralama ve sütunlar yalnızca o projede görünür. Her klasör kendi düzenini hatırlarken çalışır.")), switch("sb-projects-views", &pp, projects_keep_views, move |_, cx| {
+                    settings::update(cx, |s| s.projects_keep_views = !projects_keep_views)
                 })),
                 sub(&pp, t!("Sürücüler"), None, switch("sb-drives", &pp, shown("drives"), {
                     let on = shown("drives");

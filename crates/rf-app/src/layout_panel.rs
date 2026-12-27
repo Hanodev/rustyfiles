@@ -43,6 +43,8 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
     };
     let s = cx.global::<crate::settings::Settings>().clone();
     let weak = v.downgrade();
+    let project_view = v.update(cx, |v, cx| v.has_project_view(cx));
+    let w_project = weak.clone();
 
     // ---- layout tiles
     let tile = |id: &'static str, icon: L, label: &str, m: ViewMode, st: GridStyle| {
@@ -189,6 +191,29 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         .pb_2()
         .child(section(p, t!("Sayfa düzeni")))
         .child(tiles)
+        // (only while the open project shows this folder its own way)
+        .when(project_view, |el| {
+            el.child(
+                h_flex()
+                    .id("lt-normal-view")
+                    .role(Role::Button)
+                    .mx_4()
+                    .mt_2()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .rounded(theme::RADIUS)
+                    .text_sm()
+                    .hover(|s| s.bg(p.hover))
+                    .child(Icon::new(L::RotateCcw).size(icon::SM))
+                    .child(t!("Normal görünümü kullan"))
+                    .on_click(move |_, window, cx| {
+                        let _ = w_project.update(cx, |v, cx| v.use_normal_view(cx));
+                        window.refresh();
+                    }),
+            )
+        })
         .child(divider(p))
         .child(section(p, t!("Boyut")).when(!enabled, |d| d.text_color(p.text_tertiary)))
         .child(slider)

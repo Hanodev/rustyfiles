@@ -2742,6 +2742,7 @@ impl FolderView {
             (folder_order(s, false), s.folders_follow_sort)
         };
         let mut mixed_seen = cx.global::<crate::settings::Settings>().folders_first_by_name_only;
+        let mut project_seen = crate::layouts::project(cx.global::<crate::settings::Settings>()).map(str::to_string);
         #[cfg(windows)]
         let mut cloud_enabled = cx.global::<crate::settings::Settings>().hyperdrive_enabled;
         cx.observe_global::<crate::settings::Settings>(move |this, cx| {
@@ -2767,6 +2768,12 @@ impl FolderView {
             let mixed = cx.global::<crate::settings::Settings>().folders_first_by_name_only;
             if std::mem::replace(&mut mixed_seen, mixed) != mixed {
                 this.folder_mixing_changed(cx);
+            }
+            let project = crate::layouts::project(cx.global::<crate::settings::Settings>());
+            if project_seen.as_deref() != project {
+                let now = project.map(str::to_string);
+                let before = std::mem::replace(&mut project_seen, now.clone());
+                this.project_changed([before, now], cx);
             }
             this.follow_settings_columns(cx);
             let s = cx.global::<crate::settings::Settings>();
@@ -6470,6 +6477,32 @@ impl FolderView {
         if !self.props_sort_again(cx) {
             self.rebuild_after_sort(cx);
         }
+        cx.notify();
+    }
+
+    /// Another project was opened: a folder that one of the two has its own view of is shown as it is in the one open now.
+    fn project_changed(&mut self, projects: [Option<String>; 2], cx: &mut Context<Self>) {
+        let Some(p) = own_layout_key(self.location()) else { return };
+        if projects.iter().flatten().any(|name| crate::layouts::project_has_view(name, &p, cx)) {
+            self.load_with_its_layout(cx);
+        }
+    }
+
+    pub fn has_project_view(&self, cx: &mut App) -> bool {
+        own_layout_key(self.location()).is_some_and(|p| crate::layouts::has_project_view(&p, cx))
+    }
+
+    /// "Use the normal view": the open project forgets its own view of this folder.
+    pub fn use_normal_view(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = own_layout_key(self.location()) else { return };
+        crate::layouts::forget_project_view(&p, cx);
+        self.load_with_its_layout(cx);
+    }
+
+    /// Opens the folder again, as if come to from elsewhere: walking on in the Columns view would keep that layout.
+    fn load_with_its_layout(&mut self, cx: &mut Context<Self>) {
+        self.layout_dir = None;
+        self.load(cx);
         cx.notify();
     }
 

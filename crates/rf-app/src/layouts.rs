@@ -199,8 +199,90 @@ fn store(cx: &mut App) -> &mut Layouts {
     l
 }
 
+/// The project whose own folder views are used now: the open one, while projects have them and each folder keeps its own layout.
+pub fn project(s: &crate::settings::Settings) -> Option<&str> {
+    s.project_open.as_deref().filter(|_| s.projects_on && s.projects_keep_views && !s.sync_layout)
+}
+
+/// What the keys of a project's own folder views begin with. They stand beside the folders' keys in the same files, in the `<…>` no
+/// path starts with: an older build finds no folder under them and shows the folder's normal view.
+const PROJECT: &str = "<project>";
+
+fn project_prefix(name: &str) -> String {
+    format!("{PROJECT}{name}\n")
+}
+
+/// The key of folder `k` (a [`key`]) in `project`; the layouts that are no folder's (searches, tags) are the same in every project.
+fn key_in(project: Option<&str>, k: &str) -> Option<String> {
+    project.filter(|_| !k.starts_with('<')).map(|name| project_prefix(name) + k)
+}
+
+fn key_in_open_project(path: &Path, cx: &App) -> Option<String> {
+    key_in(project(cx.global::<crate::settings::Settings>()), &key(path))
+}
+
+/// `path`'s entry as it is in the project, else its normal one.
+fn own_or_normal<'a, V>(map: &'a HashMap<String, V>, own: Option<&str>, path: &Path) -> Option<&'a V> {
+    own.and_then(|k| map.get(k)).or_else(|| map.get(&key(path)))
+}
+
+/// Whether the project `name` has its own view of `path`.
+pub fn project_has_view(name: &str, path: &Path, cx: &mut App) -> bool {
+    let Some(k) = key_in(Some(name), &key(path)) else { return false };
+    store(cx).map.contains_key(&k) || columns_store(cx).map.contains_key(&k)
+}
+
+/// The open project has a view of its own of `path`, which "Use the normal view" forgets.
+pub fn has_project_view(path: &Path, cx: &mut App) -> bool {
+    let name = project(cx.global::<crate::settings::Settings>()).map(str::to_string);
+    name.is_some_and(|n| project_has_view(&n, path, cx))
+}
+
+pub fn forget_project_view(path: &Path, cx: &mut App) {
+    let Some(k) = key_in_open_project(path, cx) else { return };
+    if store(cx).map.remove(&k).is_some() {
+        write_soon(cx);
+    }
+    if columns_store(cx).map.remove(&k).is_some() {
+        write_columns_soon(cx);
+    }
+}
+
+/// A project's folder views go with it.
+pub fn forget_project(name: &str, cx: &mut App) {
+    move_project_views(name, None, cx);
+}
+
+pub fn rename_project(from: &str, to: &str, cx: &mut App) {
+    move_project_views(from, Some(to), cx);
+}
+
+fn move_project_views(from: &str, to: Option<&str>, cx: &mut App) {
+    if move_project_keys(&mut store(cx).map, from, to) {
+        write_soon(cx);
+    }
+    if move_project_keys(&mut columns_store(cx).map, from, to) {
+        write_columns_soon(cx);
+    }
+}
+
+/// The entries of project `from` in `map` go to project `to`, or go for good. Whether there were any.
+fn move_project_keys<V>(map: &mut HashMap<String, V>, from: &str, to: Option<&str>) -> bool {
+    let prefix = project_prefix(from);
+    let keys: Vec<String> = map.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
+    for k in &keys {
+        let value = map.remove(k);
+        if let (Some(to), Some(value)) = (to, value) {
+            map.insert(project_prefix(to) + &k[prefix.len()..], value);
+        }
+    }
+    !keys.is_empty()
+}
+
+/// The layout remembered for `path`: the open project's own, else the folder's normal one.
 pub fn get(path: &Path, cx: &mut App) -> Option<FolderLayout> {
-    store(cx).map.get(&key(path)).cloned()
+    let own = key_in_open_project(path, cx);
+    own_or_normal(&store(cx).map, own.as_deref(), path).cloned()
 }
 
 pub fn pinned(path: &Path, cx: &mut App) -> Option<FolderLayout> {
@@ -224,15 +306,17 @@ fn evict_half(map: &mut HashMap<String, FolderLayout>) {
     }
 }
 
+/// Remembers `path`'s layout, for the open project alone when projects have folder views of their own.
 pub fn set(path: &Path, layout: FolderLayout, cx: &mut App) {
+    let k = key_in_open_project(path, cx).unwrap_or_else(|| key(path));
     let s = store(cx);
-    if s.map.get(&key(path)) == Some(&layout) {
+    if s.map.get(&k) == Some(&layout) {
         return;
     }
     if s.map.len() >= MAX {
         evict_half(&mut s.map);
     }
-    s.map.insert(key(path), layout);
+    s.map.insert(k, layout);
     write_soon(cx);
 }
 
@@ -266,9 +350,9 @@ pub fn folder_layout_count(cx: &mut App) -> usize {
 }
 
 /// A key of a folder's layout: the others are names in `<…>`, which no path starts with (`<all folders>`, `<search results>`,
-/// `<tag 3>`, folder_view.rs).
+/// `<tag 3>`, folder_view.rs), but for a folder as it is in a project.
 fn is_folder_key(k: &str) -> bool {
-    !k.starts_with('<')
+    !k.starts_with('<') || k.starts_with(PROJECT)
 }
 
 /// The folders' layouts out of `map`: how many went.
@@ -349,13 +433,15 @@ fn columns_store(cx: &mut App) -> &mut FolderColumns {
 
 /// The columns `path` was given in it, if any.
 pub fn columns(path: &Path, cx: &mut App) -> Option<crate::settings::ColumnPrefs> {
-    columns_store(cx).map.get(&key(path)).cloned()
+    let own = key_in_open_project(path, cx);
+    own_or_normal(&columns_store(cx).map, own.as_deref(), path).cloned()
 }
 
 /// Keeps `cols` as `path`'s own columns (written in the background, a burst of changes once).
 pub fn set_columns(path: &Path, cols: crate::settings::ColumnPrefs, cx: &mut App) {
+    let k = key_in_open_project(path, cx).unwrap_or_else(|| key(path));
     let s = columns_store(cx);
-    if s.map.get(&key(path)) == Some(&cols) {
+    if s.map.get(&k) == Some(&cols) {
         return;
     }
     if s.map.len() >= MAX {
@@ -364,7 +450,13 @@ pub fn set_columns(path: &Path, cols: crate::settings::ColumnPrefs, cx: &mut App
             s.map.remove(&k);
         }
     }
-    s.map.insert(key(path), cols);
+    s.map.insert(k, cols);
+    write_columns_soon(cx);
+}
+
+/// Writes the folders' columns in the background, a burst of changes once.
+fn write_columns_soon(cx: &mut App) {
+    let s = columns_store(cx);
     s.dirty_gen += 1;
     let gen_ = s.dirty_gen;
     cx.spawn(async move |cx| {
@@ -639,7 +731,7 @@ mod tests {
     use serde::Deserialize;
 
     // (not `use super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
-    use super::{FolderDefault, FolderLayout, MAX, WriteJob, apply_order, covering_columns_in, covering_in, default_grid, default_row, evict_half, folds_of, forget_folders, put_capped, put_folds, write_job, write_jobs};
+    use super::{FolderDefault, FolderLayout, MAX, WriteJob, apply_order, covering_columns_in, covering_in, default_grid, default_row, evict_half, folds_of, forget_folders, put_capped, put_folds, write_job, write_jobs, key, key_in, move_project_keys, own_or_normal, project};
 
     fn layout(sort: SortKey) -> FolderLayout {
         FolderLayout { view: 0, sort, desc: true, dirs_first: true, files_first: false, row_size: 1, grid_size: 2, group: 0, then: rf_core::SortThen::NONE, sort_property: None, group_property: None, photo_group_off: false, pinned: false }
@@ -701,6 +793,46 @@ mod tests {
         left.sort();
         assert_eq!(left, ["<all folders>", "<search results>", "<tag 3>"], "the layouts that are no folder's stay");
         assert_eq!(forget_folders(&mut map), 0);
+    }
+
+    #[test]
+    fn a_folder_has_its_normal_view_until_the_project_has_one() {
+        let path = Path::new("C:\\Art\\");
+        let own = key_in(Some("Farm"), &key(path)).unwrap();
+        let mut map = HashMap::from([(key(path), 1)]);
+        assert_eq!(own_or_normal(&map, Some(&own), path), Some(&1));
+        map.insert(own.clone(), 2);
+        assert_eq!(own_or_normal(&map, Some(&own), path), Some(&2));
+        assert_eq!(own_or_normal(&map, key_in(Some("Film"), &key(path)).as_deref(), path), Some(&1), "another project");
+        assert_eq!(own_or_normal(&map, None, path), Some(&1), "outside the projects");
+        assert_eq!(key_in(Some("Farm"), "<search results>"), None, "a search is the same everywhere");
+    }
+
+    #[test]
+    fn project_views_follow_a_rename_and_go_with_the_project() {
+        let k = |name: &str| key_in(Some(name), "c:\\art").unwrap();
+        let mut map = HashMap::from([("c:\\art".to_string(), 0), (k("Farm"), 1), (k("Farm 2"), 2)]);
+        assert!(move_project_keys(&mut map, "Farm", Some("Shatterfarms")));
+        assert_eq!(map, HashMap::from([("c:\\art".to_string(), 0), (k("Shatterfarms"), 1), (k("Farm 2"), 2)]));
+        assert!(move_project_keys(&mut map, "Shatterfarms", None));
+        assert!(!move_project_keys(&mut map, "Farm", None));
+        assert_eq!(map, HashMap::from([("c:\\art".to_string(), 0), (k("Farm 2"), 2)]));
+    }
+
+    #[test]
+    fn projects_have_views_only_while_the_folders_have_their_own() {
+        let on = crate::settings::Settings { projects_on: true, projects_keep_views: true, sync_layout: false, project_open: Some("Farm".into()), ..Default::default() };
+        assert_eq!(project(&on), Some("Farm"));
+        assert_eq!(project(&crate::settings::Settings { sync_layout: true, ..on.clone() }), None);
+        assert_eq!(project(&crate::settings::Settings { projects_keep_views: false, ..on.clone() }), None);
+        assert_eq!(project(&crate::settings::Settings { project_open: None, ..on }), None);
+    }
+
+    #[test]
+    fn applying_the_defaults_forgets_the_projects_views_too() {
+        let mut map = HashMap::from([(key_in(Some("Farm"), "c:\\art").unwrap(), layout(SortKey::Size)), ("<search results>".to_string(), layout(SortKey::Name))]);
+        assert_eq!(forget_folders(&mut map), 1);
+        assert!(map.contains_key("<search results>"));
     }
 
     #[test]

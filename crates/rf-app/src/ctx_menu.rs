@@ -1657,6 +1657,10 @@ impl FolderView {
                 if !pinned("shelf") {
                     v.push(Item::action(t!("Raf"), icon(L::Inbox), |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleShelf), cx)).checked(shelf));
                 }
+                if self.has_project_view(cx) {
+                    v.push(Item::Separator);
+                    v.push(Item::action(t!("Normal görünümü kullan"), icon(L::RotateCcw), act(&me, |v, _, cx| v.use_normal_view(cx))));
+                }
                 v
             }
         };
