@@ -219,7 +219,7 @@ impl DockShown {
         #[cfg(windows)]
         let factor = s.dock_size.factor();
         #[cfg(not(windows))]
-        let factor = 1.;
+        let factor: f32 = 1.;
         let thick = (18. * factor).clamp(9., 27.);
         DockShown {
             on: s.dock_enabled,
