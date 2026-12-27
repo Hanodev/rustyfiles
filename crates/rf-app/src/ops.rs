@@ -2252,6 +2252,11 @@ pub(crate) fn write_pasted(what: Pasted, dir: PathBuf, cx: &App) -> Task<anyhow:
 }
 
 pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>) {
+    drag_archive_items_out_then(items, || {});
+}
+
+/// [`drag_archive_items_out`], then `ended` on the drag's thread once the drag is over.
+pub(crate) fn drag_archive_items_out_then(items: Vec<PathBuf>, ended: impl FnOnce() + Send + 'static) {
     #[cfg(windows)]
     let ui_thread = unsafe {
         let tid = windows::Win32::System::Threading::GetCurrentThreadId();
@@ -2275,6 +2280,7 @@ pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>) {
         if let Err(e) = rf_win::dnd::drag_out_deferred(owner, ui_thread, members, handle, cancel) {
             log::warn!("drag: {e:#}");
         }
+        ended();
     });
 }
 
@@ -2298,6 +2304,12 @@ fn drag_large_archive_items_out(items: Vec<PathBuf>) {
 
 /// An OLE drag of `items` out of the window (the selection, or a recent item of the Home page).
 pub(crate) fn drag_paths_out(items: Vec<PathBuf>) {
+    drag_paths_out_then(items, || {});
+}
+
+/// [`drag_paths_out`], then `ended` on the drag's thread once the drag is over, dropped or not (the Shelf looks then which of its
+/// items were moved away).
+pub(crate) fn drag_paths_out_then(items: Vec<PathBuf>, ended: impl FnOnce() + Send + 'static) {
     {
         if items.is_empty() {
             return;
@@ -2315,6 +2327,7 @@ pub(crate) fn drag_paths_out(items: Vec<PathBuf>) {
             if let Err(e) = rf_win::dnd::drag_out(owner, ui_thread, &items) {
                 log::warn!("drag: {e:#}");
             }
+            ended();
         });
     }
 }
