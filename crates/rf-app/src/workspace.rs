@@ -30,6 +30,9 @@ mod preview_dock;
 // the second pane as one slim pane of the window (setting `side_pane`)
 #[path = "side_pane.rs"]
 mod side_pane;
+// the second pane shows the folders selected in the first (setting `second_pane_follows`)
+#[path = "pane_follow.rs"]
+mod pane_follow;
 #[cfg(windows)]
 #[path = "cloud_preview.rs"]
 mod cloud_preview;
@@ -1079,6 +1082,7 @@ pub struct Workspace {
     /// The preview pane at the bottom: its height, the measured row and the debounced write (idle while the pane is at the right).
     preview_dock: preview_dock::Dock,
     side_pane: side_pane::SidePane,
+    pane_follow: pane_follow::PaneFollow,
     /// Debounced settings write after a pane resize.
     _width_save: Option<Task<()>>,
     /// The saved session this window holds (opened from it, or saved under it): its name stands at the far left of the tabs, so the
@@ -3731,6 +3735,7 @@ impl Workspace {
             floating_preview_row: None,
             preview_dock: preview_dock::Dock::new(prefs.preview_height),
             side_pane: Default::default(),
+            pane_follow: Default::default(),
             _width_save: None,
             session_name: None,
             session_label_cache: None,
@@ -4151,7 +4156,7 @@ impl Workspace {
     fn session_now(&self, cx: &App) -> (Vec<String>, Vec<crate::settings::SessionPane>, Vec<crate::settings::SessionTabMark>) {
         let marks = tab_marks(&self.tabs.iter().map(|t| (t.pinned, t.name.clone())).collect::<Vec<_>>());
         let tabs: Vec<(Location, Option<(Location, bool)>)> =
-            self.tabs.iter().map(|t| (t.left.read(cx).location().clone(), t.split().map(|r| (r.read(cx).location().clone(), t.right_active)))).collect();
+            self.tabs.iter().map(|t| (t.left.read(cx).location().clone(), t.split().map(|r| (self.pane_place(r, cx), t.right_active)))).collect();
         let (left, panes) = session_record(&tabs);
         (left, panes, marks)
     }
@@ -12283,7 +12288,7 @@ impl Workspace {
         let in_folder = {
             let loc = self.active_tab().read(cx).location();
             // (a search started on Home has no folder, and its results had no count, issue 5208)
-            loc.path().is_some() || loc.cloud_address().is_some() || matches!(loc, Location::Tag(_) | Location::Library { .. } | Location::Search { .. })
+            loc.path().is_some() || loc.cloud_address().is_some() || matches!(loc, Location::Tag(_) | Location::Library { .. } | Location::Folders(_) | Location::Search { .. })
         };
         let dur_enabled = cx.global::<crate::settings::Settings>().statusbar_media_duration;
         self.active_tab().update(cx, |tab, cx| tab.sync_selection_duration(in_folder && dur_enabled, cx));
@@ -14643,6 +14648,7 @@ impl Render for Workspace {
         }
         // (first: it can move the tabs, which the rest of the frame counts)
         self.settle_side_pane(window, cx);
+        self.follow_selection(cx);
         self.end_tab_drag_hints(cx);
         let dialogs = self.dialogs(window, cx);
         let dialog_closed = self.dialog_keyboard.open && dialogs.is_empty();
@@ -14861,7 +14867,7 @@ impl Render for Workspace {
             let s = cx.global::<crate::settings::Settings>();
             if s.windows_file_explorer_theme { s.commandbar_on_home_explorer_look } else { s.commandbar_on_home }
         };
-        let shows_files = matches!(self.active_tab().read(cx).location(), Location::Path(_) | Location::Search { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. } | Location::RecycleBin);
+        let shows_files = matches!(self.active_tab().read(cx).location(), Location::Path(_) | Location::Search { .. } | Location::Library { .. } | Location::Folders(_) | Location::Tag(_) | Location::Shell { .. } | Location::RecycleBin);
         let show_commandbar = shows_files || (on_home && matches!(self.active_tab().read(cx).location(), Location::Home));
         let commandbar = (show_commandbar && show_toolbar).then(|| self.render_commandbar(&p, window, cx).into_any_element());
         // (Settings › "The command bar over the list only" keeps it over the list in the Windows look too, clear of the sidebar)
@@ -15199,7 +15205,8 @@ impl Render for Workspace {
                     // pane), as the first segment of the address bar does
                     let drive_menu = cx.global::<crate::settings::Settings>().drive_menu_on_path_click;
                     let drive_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>> = Default::default();
-                    let path_strip = (show_paths || pane_buttons).then(|| {
+                    let follows = is_right && self.pane_follows(cx);
+                    let path_strip = (show_paths || pane_buttons || follows).then(|| {
                         let v = view.read(cx);
                         let (can_back, can_up) = (v.history.can_back(), v.location().parent().is_some());
                         let steps: Vec<(String, PathBuf)> = match v.location().path().filter(|_| show_paths) {
@@ -15275,7 +15282,7 @@ impl Render for Workspace {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .children(buttons)
-                            .when_some(title, |d, t| d.px_3().text_ellipsis().child(t))
+                            .when_some(title, |d, t| d.child(div().flex_1().min_w_0().px_1().overflow_hidden().text_ellipsis().child(t)))
                             .children(steps.into_iter().enumerate().map(|(i, (name, dir))| {
                                 let view = view.clone();
                                 let opens_drives = drive_picker::path_click_opens_drives(drive_menu, false, i, drive_picker::is_drive_path(&dir));
@@ -15311,6 +15318,32 @@ impl Render for Workspace {
                                             }),
                                     )
                             }))
+                            // the second pane's switch for following the selection stands at the strip's right end
+                            .when(is_right && self.picker.is_none(), |d| {
+                                let tip = t!("İkinci bölme seçilen klasörleri göstersin");
+                                d.child(div().flex_1()).child(
+                                    div()
+                                        .id("pane-follow")
+                                        .role(Role::Button)
+                                        .aria_label(tip)
+                                        .tooltip(move |_, cx| rf_ui::tooltip::label(tip, cx))
+                                        .size(px(20.))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(3.))
+                                        .cursor_pointer()
+                                        .text_color(if follows { p.accent } else { p.text_tertiary })
+                                        .when(follows, |d| d.bg(p.selection))
+                                        .hover(|s| s.bg(p.hover))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_pane_follow(window, cx);
+                                        }))
+                                        .child(Icon::new(L::Link).size(icon::SM)),
+                                )
+                            })
                     });
                     let has_strip = path_strip.is_some();
                     div()
@@ -15380,7 +15413,7 @@ impl Render for Workspace {
         // copy, see device_preview.rs)
         let previewable = {
             let loc = self.active_tab().read(cx).location();
-            loc.path().is_some() || loc.cloud_address().is_some() || matches!(loc, Location::Search { .. } | Location::Shell { .. })
+            loc.path().is_some() || loc.cloud_address().is_some() || matches!(loc, Location::Search { .. } | Location::Shell { .. } | Location::Folders(_))
         };
         let content_left_border_w = if windows_theme { 0. } else { CONTENT_BORDER_W };
         let content_right_inset_w = if !windows_theme && !compact { CONTENT_BORDER_W + CONTENT_CARD_RIGHT_MARGIN_W } else { 0. };
@@ -15812,6 +15845,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &QuickJump, window, cx| this.toggle_quick_jump(window, cx)))
             .on_action(cx.listener(|this, _: &GoSettings, window, cx| this.navigate(Location::Settings, window, cx)))
             .on_action(cx.listener(|this, _: &GoRecycleBin, window, cx| this.navigate(Location::RecycleBin, window, cx)))
+            .on_action(cx.listener(|this, _: &TogglePaneFollow, window, cx| this.toggle_pane_follow(window, cx)))
             .on_action(cx.listener(|this, _: &SwitchPane, window, cx| {
                 let r = !this.tabs[this.active].right_active;
                 this.set_active_pane(r, cx);

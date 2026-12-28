@@ -2505,6 +2505,8 @@ pub struct FolderView {
     layout_seeded: bool,
     /// The folder the layout was last applied for: Columns stays on only while walking up and down from there (issue 254).
     layout_dir: Option<PathBuf>,
+    /// The grouping the shared layout had before several folders were shown together (`Location::Folders`), which are grouped by folder.
+    group_before_folders: Option<GroupBy>,
     /// Requested this frame; started together as one batch.
     size_queue: Vec<PathBuf>,
     size_batches: Vec<(Arc<rf_win::foldersize::SizeBatch>, Vec<PathBuf>)>,
@@ -3039,6 +3041,7 @@ impl FolderView {
             pending_layout_properties: None,
             layout_seeded: false,
             layout_dir: None,
+            group_before_folders: None,
             size_queue: Default::default(),
             size_batches: Default::default(),
             size_polling: false,
@@ -3126,6 +3129,7 @@ impl FolderView {
             Location::Search { .. } => L::Search,
             Location::Tag(_) => L::Tag,
             Location::Library { .. } => L::Library,
+            Location::Folders(_) => L::FolderTree,
             Location::Shell { parsing, .. } if parsing.eq_ignore_ascii_case(rf_win::shellfolder::THIS_PC) => L::Monitor,
             Location::Shell { .. } => L::Usb,
             Location::DiskUsage(_) => L::ChartPie,
@@ -4871,15 +4875,21 @@ impl FolderView {
             }));
         }
 
-        if let Location::Library { file, .. } = self.location().clone() {
-            self.library_save = self
+        // a library, or the folders the second pane shows together: each folder's items, one list
+        let merged = match self.location() {
+            Location::Library { file, .. } => Some((Some(file.clone()), Vec::new())),
+            Location::Folders(dirs) => Some((None, dirs.clone())),
+            _ => None,
+        };
+        if let Some((library, mut folders)) = merged {
+            self.library_save = library.as_ref().and_then(|file| self
                 .places
                 .read(cx)
                 .libraries
                 .iter()
-                .find(|l| l.file == file)
+                .find(|l| l.file == *file)
                 .and_then(|l| l.default_save.clone().or_else(|| l.folders.first().cloned()))
-                .map(|d| (file.clone(), d));
+                .map(|d| (file.clone(), d)));
             self.loading = true;
             self.load_started = Instant::now();
             let generation = self.generation;
@@ -4888,16 +4898,19 @@ impl FolderView {
             std::thread::Builder::new()
                 .name("rf-library".into())
                 .spawn(move || {
-                    let Some(lib) = rf_win::libraries::load(&file) else {
-                        let _ = tx.unbounded_send(Msg::Done(Err("Kütüphane açılamadı".into())));
-                        return;
-                    };
-                    if let Some(dir) = lib.default_save.clone().or_else(|| lib.folders.first().cloned()) {
-                        let _ = tx.unbounded_send(Msg::LibrarySave(file.clone(), dir));
+                    if let Some(file) = library {
+                        let Some(lib) = rf_win::libraries::load(&file) else {
+                            let _ = tx.unbounded_send(Msg::Done(Err("Kütüphane açılamadı".into())));
+                            return;
+                        };
+                        if let Some(dir) = lib.default_save.clone().or_else(|| lib.folders.first().cloned()) {
+                            let _ = tx.unbounded_send(Msg::LibrarySave(file, dir));
+                        }
+                        folders = lib.folders;
                     }
                     let mut total = 0usize;
                     let mut last_err = None;
-                    for dir in &lib.folders {
+                    for dir in &folders {
                         let parent: Arc<std::path::Path> = dir.as_path().into();
                         let r = rf_win::list_dir(dir, 512, &|| cancel.load(Ordering::Relaxed), &mut |b| {
                             let ps = vec![parent.clone(); b.len()];
@@ -5984,6 +5997,11 @@ impl FolderView {
                         .and_then(|p| tags.get(&p).cloned().or_else(|| win.get(&p).map(|t| (u32::MAX - 1, t.clone()))))
                         .unwrap_or((u32::MAX, "Etiketsiz".into())),
                     GroupBy::Property => self.props_group_key(i),
+                    // (in the order the folders were selected in the other pane, by name: the pane is too slim for whole paths)
+                    _ if let Location::Folders(dirs) = self.location() => {
+                        let at = self.parent_of(i).and_then(|p| dirs.iter().position(|d| d == p)).unwrap_or(0);
+                        (at as u32, folder_heading(dirs, at))
+                    }
                     _ => (
                         0,
                         self.parent_of(i)
@@ -6437,7 +6455,11 @@ impl FolderView {
                 crate::layouts::set(&p, l, cx);
                 return;
             }
-            let l = self.layout_now();
+            let mut l = self.layout_now();
+            // (the headings of several folders shown together are not a choice for every folder)
+            if let Some(before) = self.group_before_folders.filter(|_| self.group == GroupBy::Folder) {
+                l.group = before.index();
+            }
             crate::layouts::set(std::path::Path::new(SHARED_LAYOUT), l, cx);
             return;
         }
@@ -6465,6 +6487,11 @@ impl FolderView {
                 let l = self.layout_now();
                 crate::layouts::set(&file, l, cx);
             }
+            // (all the folders shown together share one)
+            Location::Folders(_) => {
+                let l = self.layout_now();
+                crate::layouts::set(Path::new(FOLDERS_LAYOUT), l, cx);
+            }
             // each tag its own, as a folder (issue 254)
             Location::Tag(id) => {
                 let l = self.layout_now();
@@ -6478,7 +6505,19 @@ impl FolderView {
     /// adaptive choice once the listing is in). With "sync layout" on the tab keeps its own.
     fn apply_folder_layout(&mut self, cx: &mut Context<Self>) {
         let was_columns = self.view_mode == ViewMode::Columns;
+        if let Some(before) = self.group_before_folders.take() {
+            self.group = before;
+        }
         self.apply_folder_layout_inner(cx);
+        // Several folders shown together have a heading for each, until another grouping is chosen for them. With one layout for every
+        // folder, the grouping it had comes back in the next folder.
+        if matches!(self.location(), Location::Folders(_)) {
+            let shared = cx.global::<crate::settings::Settings>().sync_layout;
+            if shared || crate::layouts::get(Path::new(FOLDERS_LAYOUT), cx).is_none() {
+                self.group_before_folders = shared.then_some(self.group);
+                self.group = GroupBy::Folder;
+            }
+        }
         // Columns is a way of walking the tree, not a look of one folder: it stays on from folder to folder (issue 51: going up to
         // a shallow folder switched back to the details layout, the folder's own remembered one, and the arrow keys stopped walking).
         // Another layout chosen from the menu leaves it, and the remembered layouts are used again from there. Only while walking:
@@ -9850,6 +9889,11 @@ impl FolderView {
         self.selection_summary_cache.get_or_compute(self.selection_gen, self.entries_gen, &self.selected, &self.entries)
     }
 
+    /// Changes whenever the selection does, or the list it is in.
+    pub(crate) fn selection_stamp(&self) -> u64 {
+        self.selection_gen
+    }
+
     /// Marks `selected` as changed so cached selection aggregates recompute on the next read.
     pub(super) fn bump_selection(&mut self) {
         self.selection_gen = self.selection_gen.wrapping_add(1);
@@ -10174,7 +10218,7 @@ impl FolderView {
 
     /// Results from many folders (search, tag): entries carry their own parent folder.
     pub fn is_search(&self) -> bool {
-        matches!(self.location(), Location::Search { .. } | Location::Tag(_) | Location::Library { .. })
+        matches!(self.location(), Location::Search { .. } | Location::Tag(_) | Location::Library { .. } | Location::Folders(_))
     }
 
     /// Whether the listed items carry file-system paths (a folder, search hits, a tag's or library's page, or a shell namespace whose
@@ -15169,7 +15213,20 @@ fn own_layout_key(loc: &Location) -> Option<PathBuf> {
         Location::Shell { parsing, .. } if !parsing.is_empty() => Some(PathBuf::from(parsing)),
         // (its .library-ms file, the library's stable identity: issue 5823)
         Location::Library { file, .. } => Some(file.clone()),
+        Location::Folders(_) => Some(PathBuf::from(FOLDERS_LAYOUT)),
         _ => None,
+    }
+}
+
+/// The heading of folder `at` of several shown together: its name, with the folder it is in when another one has the same name (they
+/// can be selected in search results).
+fn folder_heading(dirs: &[PathBuf], at: usize) -> String {
+    let Some(dir) = dirs.get(at) else { return String::new() };
+    let name = rf_core::history::display_name(dir);
+    let twin = dirs.iter().enumerate().any(|(i, d)| i != at && rf_core::history::display_name(d).eq_ignore_ascii_case(&name));
+    match dir.parent().filter(|_| twin) {
+        Some(parent) => format!("{name} ({})", parent.display()),
+        None => name,
     }
 }
 
@@ -16911,6 +16968,9 @@ mod shared_size_tests {
 const SHARED_LAYOUT: &str = "<all folders>";
 /// The layouts' key of the one layout all searches share.
 const SEARCH_LAYOUT: &str = "<search results>";
+
+/// Where the layout of several folders shown together is kept.
+const FOLDERS_LAYOUT: &str = "<several folders>";
 /// The layouts' key of a tag's layout.
 fn tag_layout_key(id: u32) -> PathBuf {
     PathBuf::from(format!("<tag {id}>"))

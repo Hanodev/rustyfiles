@@ -1691,6 +1691,8 @@ pub struct Settings {
     pub side_pane_folder: Option<String>,
     /// `dual_pane_split` for the side pane, which has a size of its own: the share the tab's own pane takes.
     pub side_pane_split: f32,
+    /// The second pane shows the folders selected in the first one, all in one list. Off by default.
+    pub second_pane_follows: bool,
     pub menu: MenuPrefs,
     /// The conversion dialogs' kept rows, by family and format ("picture:JPEG"): see `convert_defaults`.
     pub convert_defaults: std::collections::BTreeMap<String, Vec<usize>>,
@@ -3130,6 +3132,7 @@ impl Default for Settings {
             side_pane_open: false,
             side_pane_folder: None,
             side_pane_split: 0.7,
+            second_pane_follows: false,
             menu: MenuPrefs::default(),
             convert_defaults: Default::default(),
             smooth_scroll: true,

@@ -267,7 +267,7 @@ impl Workspace {
         }
         let kept = self.side_pane.kept.1.clone();
         let folder = match &self.side_pane.view {
-            Some(v) => folder_to_keep(kept, v.read(cx).location(), self.side_pane.stand_in.as_ref()),
+            Some(v) => folder_to_keep(kept, &self.pane_place(v, cx), self.side_pane.stand_in.as_ref()),
             None => kept,
         };
         Some((self.side_pane.shown, folder))
@@ -276,7 +276,7 @@ impl Workspace {
     /// Writes the pane's state when it changed, so that it is there after a restart, a crash too.
     pub(super) fn keep_side_pane(&mut self, cx: &mut Context<Self>) {
         // (the user went on from the stand-in: coming back to it later is a choice like any other)
-        if self.side_pane.view.as_ref().is_some_and(|v| self.side_pane.stand_in.as_ref() != Some(v.read(cx).location())) {
+        if self.side_pane.view.as_ref().is_some_and(|v| self.side_pane.stand_in != Some(self.pane_place(v, cx))) {
             self.side_pane.stand_in = None;
         }
         let Some(now) = self.side_pane_record(cx).filter(|now| *now != self.side_pane.kept) else { return };

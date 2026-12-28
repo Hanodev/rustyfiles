@@ -66,6 +66,7 @@ fn kind_of(l: &Location) -> &'static str {
         Location::Settings => "settings",
         Location::Tag(_) => "tag",
         Location::Library { .. } => "library",
+        Location::Folders(_) => "folders",
         Location::Shell { .. } => "shell",
         #[allow(unreachable_patterns)]
         _ => "other",

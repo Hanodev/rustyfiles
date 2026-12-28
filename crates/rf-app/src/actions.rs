@@ -83,6 +83,8 @@ gpui::actions!(
         ToggleSidebar,
         ToggleDualPane,
         SwitchPane,
+        /// The second pane shows the folders selected in the first one, or stays where it is.
+        TogglePaneFollow,
         /// The two panes' folders compared: what one lacks, what is newer, what differs (Shift+F2, as in Total Commander).
         ComparePanes,
         /// The list of drives for the left pane (Alt+F1, as in Total Commander; with one pane, for it).
@@ -311,7 +313,7 @@ fn without_customized(bindings: impl IntoIterator<Item = KeyBinding>, custom: &s
 
 /// Only the locations that render the file list may use parent Backspace.
 pub(crate) fn parent_backspace_list(location: &rf_core::Location) -> bool {
-    matches!(location, rf_core::Location::Path(_) | rf_core::Location::Search { .. } | rf_core::Location::Tag(_) | rf_core::Location::Library { .. } | rf_core::Location::Shell { .. })
+    matches!(location, rf_core::Location::Path(_) | rf_core::Location::Search { .. } | rf_core::Location::Tag(_) | rf_core::Location::Library { .. } | rf_core::Location::Folders(_) | rf_core::Location::Shell { .. })
 }
 
 /// The outer FolderView focus also belongs to Settings and other non-list pages.

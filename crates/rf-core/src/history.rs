@@ -16,6 +16,8 @@ pub enum Location {
     Tag(u32),
     /// A Windows library (`.library-ms`), shown as the merged contents of its folders.
     Library { file: PathBuf, name: String },
+    /// Several folders in one list: the ones selected in the first pane, while the second one follows it.
+    Folders(Vec<PathBuf>),
     /// A folder of the shell namespace without a file-system path (an MTP phone under This PC,
     /// Phone Link's mobile devices, Network…). `parsing` is the desktop-absolute parsing name
     /// the shell takes back; `name` is what it shows (may be empty: then the last part of
@@ -106,6 +108,7 @@ impl Location {
             Location::Path(p) => Location::Path(clean_path(&p)),
             Location::Search { root, query } => Location::Search { root: clean_path(&root), query },
             Location::DiskUsage(p) => Location::DiskUsage(clean_path(&p)),
+            Location::Folders(dirs) => Location::Folders(dirs.iter().map(|d| clean_path(d)).collect()),
             other => other,
         }
     }
@@ -160,6 +163,7 @@ impl Location {
             },
             Location::Search { root, .. } => Some(Self::searched(root.clone())),
             Location::DiskUsage(p) => Some(Location::Path(p.clone())),
+            Location::Folders(dirs) => dirs.first().map_or(Some(Location::Home), |d| Location::Path(d.clone()).parent()),
             Location::RecycleBin | Location::Settings | Location::Tag(_) | Location::Library { .. } | Location::Downloads | Location::WhatsNew => {
                 Some(Location::Home)
             }
@@ -181,6 +185,7 @@ impl Location {
             Location::Tag(_) => "Etiket".into(),
             Location::Search { query, .. } => crate::tr::tr("Arama: {query}").replace("{query}", query),
             Location::Library { name, .. } => name.clone(),
+            Location::Folders(dirs) => dirs.iter().map(|d| display_name(d)).collect::<Vec<_>>().join(", "),
             Location::Shell { parsing, name } if name.is_empty() && parsing.eq_ignore_ascii_case(THIS_PC_PARSING) => "Bu bilgisayar".into(),
             Location::Shell { parsing, name } if name.is_empty() => shell_last_segment(parsing).to_string(),
             Location::Shell { name, .. } => name.clone(),

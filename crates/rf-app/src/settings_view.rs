@@ -3561,6 +3561,13 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("İkinci bölme dar açılır ve sekmeler değişse de klasörüyle yerinde kalır; kapatılıp yeniden açılınca kaldığı yerden sürer")),
         sw("side-pane", p, s.side_pane, |s, v| s.side_pane = v),
     ));
+    v.push(card(
+        p,
+        L::Link,
+        t!("İkinci bölme seçilen klasörleri göstersin"),
+        Some(t!("Birinci bölmede seçilen klasörlerin içindekiler ikinci bölmede, her klasör kendi başlığı altında tek listede görünür")),
+        sw("pane-follow", p, s.second_pane_follows, |s, v| s.second_pane_follows = v),
+    ));
 
     // Right-click menu (design 1.6, M23): groups by what a person wants to change. The rows stood in the order they were added,
     // two of them in the Tabs part above and Flatten under Advanced, and "Hidden commands" read as ours (FAQ #9)
@@ -7646,7 +7653,7 @@ fn shortcut_group(action: &str) -> Option<usize> {
         | "ToggleFullscreen" | "ToggleAlwaysOnTop" | "ToggleCompactOverlay" | "TogglePreview" | "ToggleSidebar" | "ToggleTheme"
         | "ToggleAllGroups" | "ToggleSingleClick" | "ToggleToolbar" => 2,
         a if a.starts_with("Sort") => 3,
-        "ToggleDualPane" | "SwitchPane" | "ComparePanes" | "CompareContents" | "CompareSubfolders" | "SelectCompareDifferences"
+        "ToggleDualPane" | "SwitchPane" | "TogglePaneFollow" | "ComparePanes" | "CompareContents" | "CompareSubfolders" | "SelectCompareDifferences"
         | "SplitPaneSideBySide" | "SplitPaneStacked" | "CloseActivePane" | "ShowInOtherPane" | "CopyToOtherPane" | "MoveToOtherPane" => 4,
         "SelectAll" | "InvertSelection" | "ToggleSelection" => 5,
         "NewFolder" | "NewTextFile" | "DownloadFromLink" | "CopyItems" | "CutItems" | "PasteItems" | "PasteIntoSelected" | "PasteShortcut"
