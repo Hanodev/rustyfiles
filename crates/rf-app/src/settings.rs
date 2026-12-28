@@ -338,6 +338,11 @@ pub fn hide_names(s: &Settings) -> Vec<String> {
 
 /// Mutates the global settings, applies side effects, saves in the background and refreshes windows.
 pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
+    // (a setting tried for the preview in Settings: made on a copy, nothing is saved or told)
+    if crate::settings_try::trying() {
+        crate::settings_try::on_the_copy(f);
+        return;
+    }
     let old = cx.global::<Settings>().clone();
     cx.update_global::<Settings, _>(|s, _| f(s));
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1894,6 +1899,18 @@ dock_own_notifications = 3
         assert!(!older.dual_pane_tab_card);
         let custom = Settings { dual_pane_tab_card: true, ..Default::default() };
         assert!(Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap().dual_pane_tab_card);
+    }
+
+    /// The side pane is a new way of dual pane: off until the user turns it on, slim, and it leaves the ordinary divider alone.
+    #[test]
+    fn the_side_pane_defaults_off_and_keeps_its_own_size_and_folder() {
+        let older = Settings::parse_lenient("dual_pane_split = 0.4\n").unwrap();
+        assert!(!older.side_pane && !older.side_pane_open && older.side_pane_folder.is_none());
+        assert_eq!((older.dual_pane_split, older.side_pane_split), (0.4, 0.7));
+        let custom = Settings { side_pane: true, side_pane_open: true, side_pane_folder: Some(r"D:\Sorted".into()), side_pane_split: 0.8, ..Default::default() };
+        let back = Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap();
+        assert!(back.side_pane && back.side_pane_open);
+        assert_eq!((back.side_pane_folder.as_deref(), back.side_pane_split, back.dual_pane_split), (Some(r"D:\Sorted"), 0.8, 0.5));
     }
 
     #[test]

@@ -111,6 +111,7 @@ fn commands() -> Vec<Cmd> {
         cmd!("Boyuta göre sırala, en küçük önce", "", L::ArrowUpDown, SortSizeSmallestFirst),
         cmd!("Çift panel aç/kapat", "Ctrl+Shift+D", L::Columns2, ToggleDualPane),
         cmd!("Panel değiştir", "F6", L::ArrowLeftRight, SwitchPane),
+        cmd!("İkinci bölme seçilen klasörleri göstersin", "", L::Link, TogglePaneFollow),
         cmd!("Panelleri karşılaştır", "Shift+F2", L::GitCompareArrows, ComparePanes),
         cmd!("Sol panelin sürücüsünü seç", "Alt+F1", L::HardDrive, DrivePickerLeft),
         cmd!("Sağ panelin sürücüsünü seç", "Alt+F2", L::HardDrive, DrivePickerRight),

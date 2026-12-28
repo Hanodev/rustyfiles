@@ -162,7 +162,7 @@ const MENU_CLEAR_TAGS: u32 = 30;
 /// The rows of the classic menu's second menu for Ferry: a device nearby each, then the settings.
 const MENU_FERRY_BASE: u32 = 10_000;
 
-/// Whether one of our own rows in the classic menu ([`FolderView::show_native_menu`]) is shown under Settings › Context menu, by
+/// Whether one of our own rows in the classic menu ([`FolderView::show_native_menu`]) is shown under Settings › File actions › Right-click menu, by
 /// the same switches as in our right-click menu (`ctx_menu`): issue 620, with "Always the classic Windows menu" on the rows switched
 /// off there were still added. The background's copy-path row has no switch in our menu either, so it stays; its terminal rows
 /// follow the terminal switch as in our menu (issue 2335).
@@ -1881,7 +1881,7 @@ impl FolderView {
         };
         let target_dir = if single_dir { items[0].clone() } else { dir.clone() };
         let mut extra = extra;
-        // the rows switched off in Settings › Context menu stay off here too (issue 620)
+        // the rows switched off in Settings › File actions › Right-click menu stay off here too (issue 620)
         let mp = cx.global::<crate::settings::Settings>().menu.clone();
         extra.retain(|i| classic_extra_shown(i.id, background, &mp));
         // (no terminal rows where no terminal can start, as in the right-click menu)
@@ -2291,6 +2291,11 @@ pub(crate) fn write_pasted(what: Pasted, dir: PathBuf, cx: &App) -> Task<anyhow:
 }
 
 pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>) {
+    drag_archive_items_out_then(items, || {});
+}
+
+/// [`drag_archive_items_out`], then `ended` on the drag's thread once the drag is over.
+pub(crate) fn drag_archive_items_out_then(items: Vec<PathBuf>, ended: impl FnOnce() + Send + 'static) {
     #[cfg(windows)]
     let ui_thread = unsafe {
         let tid = windows::Win32::System::Threading::GetCurrentThreadId();
@@ -2314,6 +2319,7 @@ pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>) {
         if let Err(e) = rf_win::dnd::drag_out_deferred(owner, ui_thread, members, handle, cancel) {
             log::warn!("drag: {e:#}");
         }
+        ended();
     });
 }
 
@@ -2337,6 +2343,12 @@ fn drag_large_archive_items_out(items: Vec<PathBuf>) {
 
 /// An OLE drag of `items` out of the window (the selection, or a recent item of the Home page).
 pub(crate) fn drag_paths_out(items: Vec<PathBuf>) {
+    drag_paths_out_then(items, || {});
+}
+
+/// [`drag_paths_out`], then `ended` on the drag's thread once the drag is over, dropped or not (the Shelf looks then which of its
+/// items were moved away).
+pub(crate) fn drag_paths_out_then(items: Vec<PathBuf>, ended: impl FnOnce() + Send + 'static) {
     {
         if items.is_empty() {
             return;
@@ -2354,6 +2366,7 @@ pub(crate) fn drag_paths_out(items: Vec<PathBuf>) {
             if let Err(e) = rf_win::dnd::drag_out(owner, ui_thread, &items) {
                 log::warn!("drag: {e:#}");
             }
+            ended();
         });
     }
 }
@@ -2820,7 +2833,7 @@ mod tests {
         }
     }
 
-    /// Issue 620: with "Always the classic Windows menu" on, the rows switched off in Settings › Context menu were still added.
+    /// Issue 620: with "Always the classic Windows menu" on, the rows switched off in Settings › File actions › Right-click menu were still added.
     #[test]
     fn classic_menu_follows_menu_prefs() {
         let on = MenuPrefs::default();

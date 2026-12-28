@@ -73,12 +73,25 @@ Once a pull request of yours is merged here or in one of the companion projects 
 [Discord](https://discord.gg/rustyfiles): connect GitHub to your Discord account, then server name ›
 Linked Roles › Contributor.
 
+## Settings
+
+[docs/settings.md](docs/settings.md) shows where a new setting goes and how it should look, with examples. Read it
+before you add one: with this many settings, a good place matters as much as the setting. It also lists the mistakes we made
+while laying out these pages, so you can skip them.
+
+## Organizing the interface
+
+[docs/ux.md](docs/ux.md) helps you decide where something new goes and how to lay out a panel.
+
 ## Texts in the interface
 
 The interface is written in Turkish and shown in 49 languages. A new text goes through
 `t!("...")` with its Turkish wording, plus its English in `crates/rf-app/src/i18n_en.rs`; if you
 don't know Turkish, write the English and say so in the PR: the maintainer words the Turkish and
 runs the translations for the other languages (`scripts/i18n_*.py`).
+
+[docs/wording.md](docs/wording.md) shows how to word texts so they are easy to understand, with examples
+from the app. It covers test names, commits and pull requests too.
 
 ## License
 

@@ -76,10 +76,11 @@ pub(crate) const KEEP_PRIVATE: &[&str] = &[
     "session_tab_marks", "session_tab_used", "session_tabs", "sidebar_folded", "window", "window_display", 
     "recent_hidden", "recent_removed", "sidebar_groups",
     // (the projects are the user's own as the groups are)
-    "projects", "project_open", "projects_outside_pinned", "projects_outside_groups",
+    "projects", "project_open", "projects_outside_pinned", "projects_outside_groups", "project_tabs", "session_project",
+    "side_pane_open", "side_pane_folder",
     // (what Settings itself remembers, M26: the changes the Overview can undo would undo the reset itself, and the page it opens on
     // is no setting)
-    "settings_recent", "settings_page",
+    "settings_recent", "settings_page", "settings_preview_hidden",
 ];
 
 /// DirectLook's own settings, in `directlook.toml` (look/config.rs: a file of its own, so the two processes do not write over each

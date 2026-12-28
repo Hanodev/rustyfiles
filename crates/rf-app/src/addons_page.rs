@@ -21,6 +21,8 @@ use rf_ui::input::InputState;
 
 use crate::addons::{self, AddonInfo, Manifest};
 use crate::themes_market::{self, ThemeInfo, ThemeList};
+use crate::settings_panes;
+use crate::settings_spec::noted_row;
 use crate::settings_view::{button, card};
 use crate::t;
 use crate::theme::Palette;
@@ -227,7 +229,7 @@ fn chip(p: &Palette, id: &'static str, label: &str, on: bool) -> Stateful<Div> {
         .border_color(if on { p.accent.opacity(0.0) } else { p.border })
         .bg(if on { p.accent.opacity(0.14) } else { p.hover })
         .text_xs()
-        .text_color(if on { p.accent } else { p.text_secondary })
+        .text_color(if on { crate::settings_panes::accent_on(p) } else { p.text_secondary })
         .font_weight(if on { FontWeight::MEDIUM } else { FontWeight::NORMAL })
         .cursor_pointer()
         .tab_index(0)
@@ -1017,22 +1019,24 @@ fn download_folder_card(p: &Palette, cx: &mut App) -> AnyElement {
     let s = cx.global::<crate::settings::Settings>();
     let custom = !s.hd_downloads.trim().is_empty();
     let shown = crate::hyperdownload::download_folder(s).map(|d| d.display().to_string()).unwrap_or_default();
-    card(
+    let reset = custom.then(|| {
+        settings_panes::reset_arrow("hd-downloads-reset", p, crate::settings_spec::changed_tip(None), |_, cx| {
+            crate::settings::update(cx, |s| s.hd_downloads.clear());
+            // (off this thread: the registration waits a moment for the add-on's own)
+            let now = cx.global::<crate::settings::Settings>().clone();
+            cx.background_spawn(async move { crate::hyperdownload::register_host_with(&now) }).detach();
+        })
+    });
+    let row = noted_row(
         p,
         L::FolderDown,
-        t!("İndirme klasörü"),
-        Some(shown.as_str()),
-        h_flex()
-            .gap_2()
-            .children(custom.then(|| {
-                button("hd-downloads-reset", p, t!("Varsayılan"), |_, cx| {
-                    crate::settings::update(cx, |s| s.hd_downloads.clear());
-                    // (off this thread: the registration waits a moment for the add-on's own)
-                    let now = cx.global::<crate::settings::Settings>().clone();
-                    cx.background_spawn(async move { crate::hyperdownload::register_host_with(&now) }).detach();
-                })
-            }))
-            .child(button("hd-downloads", p, t!("Değiştir…"), |_, cx| {
+        settings_panes::Row {
+            title: t!("İndirme klasörü").into(),
+            info: None,
+            note: Some(shown.into()),
+            child: false,
+            reset,
+            control: button("hd-downloads", p, t!("Değiştir…"), |_, cx| {
                 let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
                 let title = t!("İndirmelerin klasörünü seçin");
                 rf_win::sta::run(move |owner| {
@@ -1048,9 +1052,10 @@ fn download_folder_card(p: &Palette, cx: &mut App) -> AnyElement {
                     }
                 })
                 .detach();
-            }))
-            .into_any_element(),
-    )
+            }),
+        },
+    );
+    crate::settings_view::shell(p).child(row).into_any_element()
 }
 
 /// The key of an add-on's browser extension in the page's state (what is busy, what went wrong).
@@ -1071,25 +1076,21 @@ fn extension_card(info: &AddonInfo, p: &Palette, cx: &mut App) -> Option<AnyElem
     let key = extension_key(&info.id);
     let busy = state(cx).busy.contains_key(&key);
     let error = state(cx).errors.get(&key).cloned();
-    let mut desc = t!("Tarayıcının indirmelerini hyperdownload'a verir. Henüz mağazalarda değil, elle yüklenir: tarayıcınızın düğmesine basın (klasör hazırlanır, yolu panoya kopyalanır, tarayıcı açılır). Tarayıcıda adres çubuğuna chrome://extensions yazın (Edge: edge://extensions, Brave: brave://extensions), Geliştirici modunu açın, \"Paketlenmemiş öğe yükle\"ye basın ve klasör kutusuna yolu yapıştırın.").to_string();
+    let how = t!("Tarayıcının indirmelerini hyperdownload'a verir. Henüz mağazalarda değil, elle yüklenir: tarayıcınızın düğmesine basın (klasör hazırlanır, yolu panoya kopyalanır, tarayıcı açılır). Tarayıcıda adres çubuğuna chrome://extensions yazın (Edge: edge://extensions, Brave: brave://extensions), Geliştirici modunu açın, \"Paketlenmemiş öğe yükle\"ye basın ve klasör kutusuna yolu yapıştırın.");
+    let mut now: Vec<String> = Vec::new();
     if let Some((v, dir)) = extension_info_on_page(&info.id, cx) {
-        desc.push('\n');
-        desc.push_str(&format!("{} {v} · {}", t!("Hazır olan sürüm:"), dir.display()));
+        now.push(format!("{} {v} · {}", t!("Hazır olan sürüm:"), dir.display()));
     }
-    if let Some(e) = &error {
-        desc.push('\n');
-        desc.push_str(e);
-    }
+    now.extend(error);
     let browsers = hd_browsers_on_page(cx);
     let browsers_ready = state(cx).hd_browsers.is_some();
     if browsers_ready && browsers.is_empty() {
-        desc.push('\n');
-        desc.push_str(t!("Chrome, Edge, Brave, Yandex Browser, Vivaldi ya da Opera bulunamadı."));
+        now.push(t!("Chrome, Edge, Brave, Yandex Browser, Vivaldi ya da Opera bulunamadı.").to_string());
     }
     let control: AnyElement = if busy {
         div().text_sm().text_color(p.text_secondary).child(t!("Hazırlanıyor…")).into_any_element()
     } else {
-        let mut row = h_flex().gap_2();
+        let mut row = settings_panes::wide_controls();
         // (with no browser found the folder and its path can still be had, for one that isn't known here)
         if browsers.is_empty() {
             let info = info.clone();
@@ -1101,7 +1102,8 @@ fn extension_card(info: &AddonInfo, p: &Palette, cx: &mut App) -> Option<AnyElem
         }
         row.into_any_element()
     };
-    Some(card(p, L::Puzzle, t!("Tarayıcı uzantısı"), Some(&desc), control))
+    let note = (!now.is_empty()).then(|| now.join("\n").into());
+    Some(crate::settings_view::shell(p).child(noted_row(p, L::Puzzle, settings_panes::Row { title: t!("Tarayıcı uzantısı").into(), info: Some(how.into()), note, child: false, reset: None, control })).into_any_element())
 }
 
 /// A browser's button of [`extension_card`]: the folder ready (as it is when it already is this version's), its path on the
@@ -1391,13 +1393,19 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
         crate::hyperdrive::ID => {
             let on = cx.global::<crate::settings::Settings>().hyperdrive_enabled;
             let error = (on && crate::hyperdrive::failed()).then(|| t!("hyperdrive yanıt vermedi. Yeniden denemek için kapatıp açın."));
-            out.push(card(
+            let row = noted_row(
                 p,
                 L::Cloud,
-                t!("hyperdrive hesaplarını göster"),
-                error.or(Some(t!("hyperdrive, rclone kullanır. Hesap bilgileri rclone yapılandırmasında saklanır."))),
-                crate::settings_view::switch("hyperdrive-enabled", p, on, move |_, cx| crate::settings::update(cx, |s| s.hyperdrive_enabled = !on)),
-            ));
+                settings_panes::Row {
+                    title: t!("hyperdrive hesaplarını göster").into(),
+                    info: Some(t!("hyperdrive, rclone kullanır. Hesap bilgileri rclone yapılandırmasında saklanır.").into()),
+                    note: error.map(Into::into),
+                    child: false,
+                    reset: None,
+                    control: crate::settings_view::switch("hyperdrive-enabled", p, on, move |_, cx| crate::settings::update(cx, |s| s.hyperdrive_enabled = !on)),
+                },
+            );
+            out.push(crate::settings_view::shell(p).child(row).into_any_element());
             if on && matches!(crate::hyperdrive::accounts(cx), crate::hyperdrive::Accounts::Ready(_)) {
                 out.push(card(p, L::Plus, t!("hyperdrive hesabı ekle"), None,
                     button("hyperdrive-add", p, t!("Ekle"), crate::hyperdrive::account::show)));
@@ -1416,7 +1424,7 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
                 p,
                 L::PictureInPicture2,
                 t!("İndirilenler ayrı pencerede açılsın"),
-                Some(t!("Kenar çubuğundaki hyperdownload satırı, sayfayı sekme yerine kendi penceresinde açar")),
+                None,
                 crate::settings_view::switch("hd-own-window", p, own, move |_, cx| crate::settings::update(cx, |s| s.hd_own_window = !own)),
             ));
             if has_window_exe {
@@ -1556,7 +1564,7 @@ fn action(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>,
 
 /// The small pill of a card: who made it, "Installed", "Experimental".
 pub(crate) fn pill(p: &Palette, icon: Option<L>, text: impl Into<SharedString>, tint: bool) -> AnyElement {
-    let (fg, bg, line) = if tint { (p.accent, p.accent.opacity(0.14), p.accent.opacity(0.0)) } else { (p.text_secondary, p.hover, p.border) };
+    let (fg, bg, line) = if tint { (crate::settings_panes::accent_on(p), p.accent.opacity(0.14), p.accent.opacity(0.0)) } else { (p.text_secondary, p.hover, p.border) };
     h_flex()
         .flex_shrink_0()
         .h(px(20.))
@@ -1700,7 +1708,7 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
             .justify_center()
             .rounded(crate::theme::RADIUS_SM)
             .bg(p.accent.opacity(0.14))
-            .child(Icon::new(symbol(&id)).size(icon::LG).text_color(p.accent))
+            .child(Icon::new(symbol(&id)).size(icon::LG).text_color(crate::settings_panes::accent_on(p)))
             .into_any_element(),
     };
     let toggle = {
@@ -1716,7 +1724,8 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
     let head = h_flex()
         .id(SharedString::from(format!("addon-row-{id}")))
         .flex_1()
-        .min_w_0()
+        // (in a narrow column the buttons go under the words instead of squeezing them)
+        .min_w(px(240.))
         .gap_3()
         .items_center()
         .cursor_pointer()
@@ -1754,7 +1763,7 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
 
     // At the right, where it stands and what to do with it: installed, its version, its settings and a check for a new version
     // (or the update itself when there is one); not installed, Install (the user, 2026-12-24).
-    let mut stand = h_flex().flex_shrink_0().gap_2().items_center();
+    let mut stand = h_flex().flex_shrink_0().max_w_full().ml_auto().flex_wrap().justify_end().gap_2().items_center();
     if update {
         stand = stand.child(pill(p, Some(L::ArrowUp), format!("{} {}", t!("Yeni sürüm:"), info.version), true));
     } else if let Some(h) = &have {
@@ -1797,7 +1806,7 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
         .bg(p.hover)
         .border_1()
         .border_color(if open { p.accent.opacity(0.5) } else { p.border })
-        .child(h_flex().w_full().gap_3().p_3().items_center().child(head).child(stand));
+        .child(h_flex().w_full().flex_wrap().gap_3().p_3().items_center().child(head).child(stand));
     // a download shows on the closed row too
     if let Some((done, total, _)) = &busy {
         let fraction = (*total > 0).then(|| *done as f32 / *total as f32);
@@ -1826,11 +1835,11 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
                 .id(SharedString::from(format!("addon-source-{id}")))
                 .gap_1()
                 .items_center()
-                .text_color(p.accent)
+                .text_color(crate::settings_panes::accent_on(p))
                 .cursor_pointer()
                 .tab_index(0)
                 .hover(|s| s.underline())
-                .child(Icon::new(L::ExternalLink).size(px(11.)).text_color(p.accent))
+                .child(Icon::new(L::ExternalLink).size(px(11.)).text_color(crate::settings_panes::accent_on(p)))
                 .child(t!("Kaynak kodu"))
                 .on_click(move |_, _, _| open_url(source.clone())),
         );
@@ -2191,6 +2200,7 @@ fn theme_toolbar(p: &Palette, search: Option<&Entity<InputState>>, filter: Theme
         }))
         .child(
             h_flex()
+                .flex_wrap()
                 .gap_1p5()
                 .child(chip("themes-all", t!("Tümü"), ThemeFilter::All))
                 .child(chip("themes-dark", t!("Koyu"), ThemeFilter::Dark))
@@ -2199,7 +2209,17 @@ fn theme_toolbar(p: &Palette, search: Option<&Entity<InputState>>, filter: Theme
         .into_any_element()
 }
 
-/// The Themes part of the page.
+/// The store of themes, Appearance's page after the installed ones. (Settings' search builds every page: it reads nothing from the
+/// web for that, and finds the store by the row that leads to it.)
+pub fn themes_page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
+    if crate::settings_view::collecting() {
+        return Vec::new();
+    }
+    let cols = columns(cx);
+    themes_section(p, cols, cx).into_iter().map(inset).collect()
+}
+
+/// The themes of the store: its search, its filter and the cards.
 fn themes_section(p: &Palette, cols: usize, cx: &mut App) -> Vec<AnyElement> {
     if state(cx).themes.is_none() {
         load_themes(cx);
@@ -2253,7 +2273,7 @@ fn themes_section(p: &Palette, cols: usize, cx: &mut App) -> Vec<AnyElement> {
             };
             out.push(heading(p, t!("Temalar"), note));
             if list.themes.is_empty() {
-                out.push(notice(p, L::Palette, t!("Şu an kurulabilecek bir tema yok."), Some(t!("Kendi temanızı Ayarlar › Görünüm › Tema klasörü'nden de kullanabilirsiniz.")), None));
+                out.push(notice(p, L::Palette, t!("Şu an kurulabilecek bir tema yok."), Some(t!("Kendi temanızı Ayarlar › Görünüm › Kurulu tema'dan da kullanabilirsiniz.")), None));
             } else {
                 out.push(theme_toolbar(p, search.as_ref(), filter));
                 if hits.is_empty() {
@@ -2332,29 +2352,37 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     out
 }
 
-/// The add-on store: what add-ons are, the list read from the web, each add-on a row, and the themes.
+/// What of the store is no setting's row (its headings, search, lists and cards), kept off the pane's edges as the rows' words are.
+fn inset(el: AnyElement) -> AnyElement {
+    div().w_full().px_4().py_2().child(el).into_any_element()
+}
+
+/// The add-on store: what add-ons are, the list read from the web, and each add-on a row.
 fn store(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     if state(cx).manifest.is_none() {
         load(cx);
     }
     let mut out: Vec<AnyElement> = vec![
         v_flex()
-            .pb_1()
+            .px_4()
+            .py_2()
             // (the page's title, "Eklenti mağazası", is the Settings shell's own)
             .child(div().max_w(px(640.)).text_sm().text_color(p.text_secondary).child(t!("Eklentiler rustyfiles'a ayrı programlar olarak eklenir: yalnızca siz kurunca indirilir, rustyfiles'ın listesindeki parmak iziyle (SHA-256) denetlenir ve istediğiniz zaman kaldırılır.")))
             .into_any_element(),
         auto_update_card(p, cx),
         start_menu_card(p, cx),
+        // (the themes stood under the add-ons until they went to Appearance)
+        crate::settings_view::theme_store_card(p),
     ];
     let st = state(cx);
     let manifest = match &st.manifest {
         None => {
-            out.push(notice(p, L::LoaderCircle, t!("Eklenti listesi okunuyor…"), None, None));
+            out.push(inset(notice(p, L::LoaderCircle, t!("Eklenti listesi okunuyor…"), None, None)));
             return out;
         }
         Some(Err(e)) => {
             let e = e.clone();
-            out.push(notice(
+            out.push(inset(notice(
                 p,
                 L::CircleAlert,
                 t!("Eklenti listesi okunamadı"),
@@ -2363,7 +2391,7 @@ fn store(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                     state(cx).manifest = None;
                     load(cx);
                 })),
-            ));
+            )));
             return out;
         }
         Some(Ok(m)) => m.clone(),
@@ -2374,7 +2402,7 @@ fn store(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         (st.refreshing, st.refresh_error.clone())
     };
     let waiting = updates_in(&manifest, |id| installed_on_page(id, cx));
-    let mut buttons = h_flex().gap_2().items_center();
+    let mut buttons = h_flex().flex_wrap().justify_end().gap_2().items_center();
     if !waiting.is_empty() {
         let all = waiting.clone();
         buttons = buttons.child(action("addons-update-all", p, format!("{} ({})", t!("Tümünü güncelle"), waiting.len()), true, move |_, cx| {
@@ -2392,13 +2420,13 @@ fn store(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         buttons.into_any_element(),
     ));
     if let Some(e) = refresh_error {
-        out.push(notice(p, L::CircleAlert, t!("Eklenti listesi okunamadı"), Some(&e), None));
+        out.push(inset(notice(p, L::CircleAlert, t!("Eklenti listesi okunamadı"), Some(&e), None)));
     }
-    out.push(heading(p, t!("Eklentiler"), (!manifest.addons.is_empty()).then(|| manifest.addons.len().to_string())));
+    out.push(inset(heading(p, t!("Eklentiler"), (!manifest.addons.is_empty()).then(|| manifest.addons.len().to_string()))));
     if manifest.addons.is_empty() {
-        out.push(notice(p, L::Package, t!("Şu an kurulabilecek bir eklenti yok."), Some(t!("Yeni eklentiler çıkınca burada görünür.")), None));
+        out.push(inset(notice(p, L::Package, t!("Şu an kurulabilecek bir eklenti yok."), Some(t!("Yeni eklentiler çıkınca burada görünür.")), None)));
     }
-    // the search over them (the user, 2026-12-18: "there are not many now, there will be"): the same box as the themes' below
+    // the search over them (the user, 2026-12-18: "there are not many now, there will be"): the same box as the themes'
     let search = state(cx).addon_search.clone();
     let query = search.as_ref().map(|e| e.read(cx).value().trim().to_string()).unwrap_or_default();
     if !manifest.addons.is_empty() {
@@ -2412,6 +2440,8 @@ fn store(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         out.push(
             h_flex()
                 .w_full()
+                .px_4()
+                .py_2()
                 .flex_wrap()
                 .gap_3()
                 .items_center()
@@ -2420,6 +2450,7 @@ fn store(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                 }))
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .gap_1p5()
                         .child(order("addons-sort-list", t!("Varsayılan"), AddonSort::List))
                         .child(order("addons-sort-downloads", t!("En çok indirilen"), AddonSort::Downloads))
@@ -2436,15 +2467,13 @@ fn store(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     };
     let shown = sorted_addons(&manifest.addons, matching_addons(&manifest.addons, &query, addon_words), sort, &stats);
     if shown.is_empty() && !manifest.addons.is_empty() {
-        out.push(notice(p, L::SearchX, t!("Eşleşen eklenti yok"), Some(t!("Başka bir ad ya da başka bir sözcük yazın.")), None));
+        out.push(inset(notice(p, L::SearchX, t!("Eşleşen eklenti yok"), Some(t!("Başka bir ad ya da başka bir sözcük yazın.")), None)));
     }
     // a list: each add-on one row, opened in place for the rest of it (`addon_row`)
     let rows: Vec<AnyElement> = shown.iter().map(|&i| addon_row(&manifest.addons[i], p, cx)).collect();
     if !rows.is_empty() {
-        out.push(v_flex().w_full().gap_2().children(rows).into_any_element());
+        out.push(inset(v_flex().w_full().gap_2().children(rows).into_any_element()));
     }
-    let cols = columns(cx);
-    out.extend(themes_section(p, cols, cx));
     out
 }
 

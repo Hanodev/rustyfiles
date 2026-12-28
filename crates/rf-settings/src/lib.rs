@@ -1345,6 +1345,14 @@ pub struct Settings {
     pub projects_outside_pinned: Option<Vec<PathBuf>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub projects_outside_groups: Vec<SidebarGroup>,
+    /// Each project has tabs of its own, which change with it (off by default).
+    pub projects_keep_tabs: bool,
+    /// A folder's layout and columns changed while a project is open are kept for that project alone (`layouts::project`; off by default).
+    pub projects_keep_views: bool,
+    /// The tabs put away for each project, under its name; "" = those outside the projects. The window that shows a project's tabs
+    /// writes them here as it writes the session. Not in [`Project`]: a list of open folders is private and is not exported.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub project_tabs: Vec<NamedSession>,
     /// Sections of the Home page that are hidden: "quick", "drives", "devices", "tags",
     /// "network", "recent".
     pub home_hidden: Vec<String>,
@@ -1440,6 +1448,10 @@ pub struct Settings {
     /// When each of `session_tabs` was last in front, in seconds since 1970, so that a restart does not start
     /// `close_unused_tabs_hours` over (issue 4045). Empty while that is off.
     pub session_tab_used: Vec<u64>,
+    /// The project `session_tabs` are of ("" = outside the projects; `None`: of none), so that a restart does not take them for the
+    /// tabs of the project that happens to be open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_project: Option<String>,
     /// Sessions saved by name (the tab strip's menu: "Save session…", "Open session").
     pub saved_sessions: Vec<NamedSession>,
     /// User pins. `None` = the default known folders.
@@ -1657,6 +1669,8 @@ pub struct Settings {
     /// A saved session opened from the tab menu takes the place of this window's tabs (they can be reopened, Ctrl+Shift+T) instead of
     /// opening a new window (issue 41). Off by default.
     pub sessions_in_this_window: bool,
+    /// The Shelf's items are there again after a restart (kept in `shelf.json`). Off by default.
+    pub shelf_remember: bool,
     /// New tabs start split in two panes.
     pub dual_pane_new_tabs: bool,
     /// With `dual_pane_new_tabs` on: a file another program asks to be shown in its folder ("Show in folder" in a browser's
@@ -1682,6 +1696,17 @@ pub struct Settings {
     /// The share of the tab the first pane takes (the left one, or the upper one when stacked): the divider between the two panes is
     /// dragged (issue 284: "I kept trying to drag the middle divider, but I cannot"). 0.5 is the middle.
     pub dual_pane_split: f32,
+    /// The second pane is one slim pane for the whole window that stays put with its folder while the tabs change, instead of a second
+    /// view of the tab it was opened in. Off by default.
+    pub side_pane: bool,
+    /// The side pane was open when it was last switched: a new window opens with it.
+    pub side_pane_open: bool,
+    /// The folder the side pane shows, written as a session's tab is. None until it was open once.
+    pub side_pane_folder: Option<String>,
+    /// `dual_pane_split` for the side pane, which has a size of its own: the share the tab's own pane takes.
+    pub side_pane_split: f32,
+    /// The second pane shows the folders selected in the first one, all in one list. Off by default.
+    pub second_pane_follows: bool,
     pub menu: MenuPrefs,
     /// The conversion dialogs' kept rows, by family and format ("picture:JPEG"): see `convert_defaults`.
     pub convert_defaults: std::collections::BTreeMap<String, Vec<usize>>,
@@ -2207,6 +2232,9 @@ pub struct Settings {
     /// The path in the address bar shows the folders' names on the disk (`C:\Users\me\Documents`) instead of the names Windows
     /// translates them to (`C:\Kullanıcılar\me\Belgeler`), as typed or used by programs (issue 442). Off: Explorer's look.
     pub address_real_names: bool,
+    /// A slash between the folders in the address bar (`C:/Users/me`) instead of an arrow, and in the path above each pane. Only the look:
+    /// a copied path has Windows' own backslashes. Off: Explorer's look.
+    pub address_slashes: bool,
     /// Double-clicking a ZIP/7z/tar opens it like a folder (read-only).
     pub browse_archives: bool,
     /// Double-clicking an archive extracts it, as a click on "Çıkar" does (`quick_extract`), whatever `browse_archives` says (issue 3055).
@@ -2296,6 +2324,8 @@ pub struct Settings {
     pub quicklook_path: String,
     /// Space hands the file to Seer (1218.io) instead of DirectLook (`seer`).
     pub space_seer: bool,
+    /// Space shows the file big in the preview pane instead of DirectLook's window, with DirectLook off too (`preview_big`).
+    pub space_pane: bool,
     /// A double click (or Enter) on a picture shows it in DirectLook instead of handing it to the system's photo viewer, so a
     /// folder of pictures can be flipped through with the preview's arrows.
     pub look_pictures_open: bool,
@@ -2824,6 +2854,9 @@ pub struct Settings {
     /// The address of the Settings page shown last (`dock/look`); empty: Settings opens on the Overview.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub settings_page: String,
+    /// The preview of the Settings pages is put away with the button at their top.
+    #[serde(default)]
+    pub settings_preview_hidden: bool,
 }
 
 /// Settings -> Files: the number after the name of several items renamed to one name with F2 (issue 5754).
@@ -2990,6 +3023,9 @@ impl Default for Settings {
             project_open: None,
             projects_outside_pinned: None,
             projects_outside_groups: Vec::new(),
+            projects_keep_tabs: false,
+            projects_keep_views: false,
+            project_tabs: Vec::new(),
             drive_place_icons: Vec::new(),
             home_hidden: Vec::new(),
             home_split_drives: false,
@@ -3019,6 +3055,7 @@ impl Default for Settings {
             session_panes: Vec::new(),
             session_tab_marks: Vec::new(),
             session_tab_used: Vec::new(),
+            session_project: None,
             session_active: 0,
             saved_sessions: Vec::new(),
             pinned: None,
@@ -3108,6 +3145,7 @@ impl Default for Settings {
             launch_in_new_window: false,
             reuse_window_on_launch: false,
             sessions_in_this_window: false,
+            shelf_remember: false,
             dual_pane_new_tabs: false,
             reveal_single_pane: false,
             dual_pane_close: DualPaneClose::Right,
@@ -3117,6 +3155,11 @@ impl Default for Settings {
             dual_pane_tab_titles: false,
             dual_pane_tab_card: false,
             dual_pane_split: 0.5,
+            side_pane: false,
+            side_pane_open: false,
+            side_pane_folder: None,
+            side_pane_split: 0.7,
+            second_pane_follows: false,
             menu: MenuPrefs::default(),
             convert_defaults: Default::default(),
             smooth_scroll: true,
@@ -3332,6 +3375,7 @@ impl Default for Settings {
             sidebar_tree_follow: true,
             address_commands: true,
             address_real_names: false,
+            address_slashes: false,
             browse_archives: true,
             extract_on_open: false,
             archive_remember_passwords: true,
@@ -3366,6 +3410,7 @@ impl Default for Settings {
             space_quicklook: false,
             quicklook_path: String::new(),
             space_seer: false,
+            space_pane: false,
             look_pictures_open: false,
             directlook_enabled: true,
             quick_search: true,
@@ -3557,6 +3602,7 @@ impl Default for Settings {
             ferry_auto_accept_trusted: true,
             settings_recent: Vec::new(),
             settings_page: String::new(),
+            settings_preview_hidden: false,
         }
     }
 }

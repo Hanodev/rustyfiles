@@ -412,7 +412,7 @@ impl FolderView {
         let check_network = match self.location() {
             Location::Path(_) => self.props_local().then_some(false),
             Location::Search { root, .. } if !root.as_os_str().is_empty() => Some(true),
-            Location::Tag(_) | Location::Library { .. } => Some(true),
+            Location::Tag(_) | Location::Library { .. } | Location::Folders(_) => Some(true),
             _ => None,
         };
         let Some(check_network) = check_network else {

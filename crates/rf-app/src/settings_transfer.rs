@@ -71,7 +71,11 @@ pub const PRIVATE_KEYS: &[&str] = &[
     "session_tab_marks",
     "session_tab_used",
     "session_active",
+    "side_pane_open",
+    "side_pane_folder",
     "saved_sessions",
+    "project_tabs",
+    "session_project",
     "dialog_folders",
     "dialog_last_folders",
     "dock_weather_city",
@@ -92,6 +96,7 @@ pub const PRIVATE_KEYS: &[&str] = &[
     // (Settings' own memory: what was changed on this PC and where Settings stood, design 6.8)
     "settings_recent",
     "settings_page",
+    "settings_preview_hidden",
 ];
 
 /// The keys of [`PROGRAM_KEYS`] whose value in `imported` is another than in `current` (missing counts as empty), and those of
@@ -221,7 +226,11 @@ pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx
                 s.session_tab_marks = old.session_tab_marks.clone();
                 s.session_tab_used = old.session_tab_used.clone();
                 s.session_active = old.session_active;
+                s.side_pane_open = old.side_pane_open;
+                s.side_pane_folder = old.side_pane_folder.clone();
                 s.saved_sessions = old.saved_sessions.clone();
+                s.project_tabs = old.project_tabs.clone();
+                s.session_project = old.session_project.clone();
                 s.search_history = old.search_history.clone();
                 s.dialog_folders = old.dialog_folders.clone();
                 s.dialog_last_folders = old.dialog_last_folders.clone();
@@ -236,6 +245,7 @@ pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx
                 s.dismissed_update = old.dismissed_update.clone();
                 s.settings_recent = old.settings_recent.clone();
                 s.settings_page = old.settings_page.clone();
+                s.settings_preview_hidden = old.settings_preview_hidden;
 s.recent_hidden = old.recent_hidden.clone();
                 if !take_programs {
                     s.git_path = old.git_path.clone();

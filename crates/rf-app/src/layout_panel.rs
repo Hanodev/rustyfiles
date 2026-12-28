@@ -43,6 +43,8 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
     };
     let s = cx.global::<crate::settings::Settings>().clone();
     let weak = v.downgrade();
+    let project_view = v.update(cx, |v, cx| v.has_project_view(cx));
+    let w_project = weak.clone();
 
     // ---- layout tiles
     let tile = |id: &'static str, icon: L, label: &str, m: ViewMode, st: GridStyle| {
@@ -189,6 +191,29 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         .pb_2()
         .child(section(p, t!("Sayfa düzeni")))
         .child(tiles)
+        // (only while the open project shows this folder its own way)
+        .when(project_view, |el| {
+            el.child(
+                h_flex()
+                    .id("lt-normal-view")
+                    .role(Role::Button)
+                    .mx_4()
+                    .mt_2()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .rounded(theme::RADIUS)
+                    .text_sm()
+                    .hover(|s| s.bg(p.hover))
+                    .child(Icon::new(L::RotateCcw).size(icon::SM))
+                    .child(t!("Normal görünümü kullan"))
+                    .on_click(move |_, window, cx| {
+                        let _ = w_project.update(cx, |v, cx| v.use_normal_view(cx));
+                        window.refresh();
+                    }),
+            )
+        })
         .child(divider(p))
         .child(section(p, t!("Boyut")).when(!enabled, |d| d.text_color(p.text_tertiary)))
         .child(slider)
@@ -197,7 +222,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         .when(!pinned("hidden"), |el| {
             el.child(row(
                 t!("Gizli öğeler"),
-                crate::settings_view::switch("lt-hidden", p, hidden, move |window, cx| {
+                crate::settings_view::worded_switch("lt-hidden", p, hidden, move |window, cx| {
                     let _ = w_hidden.update(cx, |v, cx| v.toggle_hidden(cx));
                     window.refresh();
                 }),
@@ -206,7 +231,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         .when(!pinned("extensions"), |el| {
             el.child(row(
                 t!("Dosya uzantıları"),
-                crate::settings_view::switch("lt-ext", p, ext, move |window, cx| {
+                crate::settings_view::worded_switch("lt-ext", p, ext, move |window, cx| {
                     crate::settings::update(cx, |s| s.show_extensions = !ext);
                     window.refresh();
                 }),
@@ -215,7 +240,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         // (here as well as in Settings: a switch one changes while looking at a folder, discussion 1418)
         .child(row(
             t!("Küçük resimler"),
-            crate::settings_view::switch("lt-thumbs", p, thumbs, move |window, cx| {
+            crate::settings_view::worded_switch("lt-thumbs", p, thumbs, move |window, cx| {
                 crate::settings::update(cx, |s| s.show_thumbnails = !thumbs);
                 window.refresh();
             }),
@@ -223,7 +248,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         .when(list_shown, |d| {
             d.child(row(
                 t!("Listeyi sütun sütun doldur"),
-                crate::settings_view::switch("lt-colfirst", p, columns_first, move |window, cx| {
+                crate::settings_view::worded_switch("lt-colfirst", p, columns_first, move |window, cx| {
                     crate::settings::update(cx, |s| s.list_columns_first = !columns_first);
                     window.refresh();
                 }),
@@ -232,7 +257,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         .when(tiles_shown, |d| {
             d.child(row(t!("Izgarada ad satırları"), name_lines_choice(p, name_lines))).child(row(
                 t!("Izgarada adın altında boyut"),
-                crate::settings_view::switch("lt-size-line", p, size_line, move |window, cx| {
+                crate::settings_view::worded_switch("lt-size-line", p, size_line, move |window, cx| {
                     crate::settings::update(cx, |s| s.tile_size_line = !size_line);
                     window.refresh();
                 }),
@@ -240,8 +265,8 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         })
         .when(videos_shown && thumbs, |d| {
             d.child(row(
-                t!("Videoların üzerinde kaydırarak gezin"),
-                crate::settings_view::switch("lt-flip", p, flip, move |window, cx| {
+                t!("Videoların ve 3B modellerin üzerinde kaydır"),
+                crate::settings_view::worded_switch("lt-flip", p, flip, move |window, cx| {
                     crate::settings::update(cx, |s| s.tile_flip = !flip);
                     window.refresh();
                 }),
@@ -249,7 +274,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         })
         .child(row(
             t!("Uyarlanabilir düzen"),
-            crate::settings_view::switch("lt-adaptive", p, adaptive, move |window, cx| {
+            crate::settings_view::worded_switch("lt-adaptive", p, adaptive, move |window, cx| {
                 crate::settings::update(cx, |s| {
                     s.default_view = if adaptive { crate::settings::DefaultView::Details } else { crate::settings::DefaultView::Adaptive }
                 });
@@ -259,7 +284,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         .when(!pinned("dual"), |el| {
             el.child(row(
                 t!("Çift panel"),
-                crate::settings_view::switch("lt-dual", p, d, move |window, cx| {
+                crate::settings_view::worded_switch("lt-dual", p, d, move |window, cx| {
                     dual2.set(!dual2.get());
                     let _ = owner.update(cx, |_, w, cx| w.dispatch_action(Box::new(crate::actions::ToggleDualPane), cx));
                     window.refresh();
@@ -270,7 +295,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         .when(d, |el| {
             el.child(row(
                 t!("Panelleri karşılaştır"),
-                crate::settings_view::switch("lt-compare", p, compared, move |window, cx| {
+                crate::settings_view::worded_switch("lt-compare", p, compared, move |window, cx| {
                     let _ = owner.update(cx, |_, w, cx| w.dispatch_action(Box::new(crate::actions::ComparePanes), cx));
                     window.refresh();
                 }),
@@ -280,7 +305,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         .when(d && compared, |el| {
             el.child(row(
                 t!("Alt klasörleri de karşılaştır"),
-                crate::settings_view::switch("lt-compare-sub", p, subfolders, move |window, cx| {
+                crate::settings_view::worded_switch("lt-compare-sub", p, subfolders, move |window, cx| {
                     let _ = owner.update(cx, |_, w, cx| w.dispatch_action(Box::new(crate::actions::CompareSubfolders), cx));
                     window.refresh();
                 }),
@@ -289,7 +314,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         .when(!pinned("shelf"), |el| {
             el.child(row(
                 t!("Raf"),
-                crate::settings_view::switch("lt-shelf", p, sh, move |window, cx| {
+                crate::settings_view::worded_switch("lt-shelf", p, sh, move |window, cx| {
                     shelf2.set(!shelf2.get());
                     let _ = owner.update(cx, |_, w, cx| w.dispatch_action(Box::new(crate::actions::ToggleShelf), cx));
                     window.refresh();
