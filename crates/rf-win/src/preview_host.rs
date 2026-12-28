@@ -517,6 +517,7 @@ pub fn mf_decodes(codec: &str) -> bool {
     let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: sub };
     // DirectLook may ask from a worker thread that has no apartment yet (already in one is fine)
     let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+    mf_keep_started();
     unsafe {
         let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
         let mut n = 0u32;
@@ -541,6 +542,26 @@ type MfpCreate = unsafe extern "system" fn(
     *mut *mut core::ffi::c_void,
 ) -> windows_core::HRESULT;
 
+/// Starts Media Foundation for the rest of the process, on first use. False: it is not there. Any thread.
+///
+/// WHY: Windows' property handler for videos and songs starts and stops Media Foundation around every file it reads. When its stop
+/// was the last one while another thread was in MFTEnumEx, each waited for a lock the other had, and from then on every read of a
+/// media file's details in the process hung. A start that is never stopped keeps theirs from being the last.
+fn mf_keep_started() -> bool {
+    use windows::Win32::System::LibraryLoader::GetProcAddress;
+    use windows::core::s;
+    static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| unsafe {
+        let Ok(plat) = crate::load_system_dll(w!("mfplat.dll")) else { return false };
+        if let Some(startup) = GetProcAddress(plat, s!("MFStartup")) {
+            // SAFETY: MFStartup(ULONG Version, DWORD dwFlags) -> HRESULT
+            let startup: unsafe extern "system" fn(u32, u32) -> windows_core::HRESULT = std::mem::transmute(startup);
+            let _ = startup(windows::Win32::Media::MediaFoundation::MF_VERSION, windows::Win32::Media::MediaFoundation::MFSTARTUP_FULL);
+        }
+        true
+    })
+}
+
 /// Media Foundation is loaded on the first Play, not at start-up: linking MFPCreateMediaPlayer
 /// statically made every launch load mfplay.dll and mfplat.dll. Also runs MFStartup once.
 fn mf_create() -> Option<MfpCreate> {
@@ -548,11 +569,8 @@ fn mf_create() -> Option<MfpCreate> {
     use windows::core::s;
     static F: std::sync::OnceLock<Option<MfpCreate>> = std::sync::OnceLock::new();
     *F.get_or_init(|| unsafe {
-        let plat = crate::load_system_dll(w!("mfplat.dll")).ok()?;
-        if let Some(startup) = GetProcAddress(plat, s!("MFStartup")) {
-            // SAFETY: MFStartup(ULONG Version, DWORD dwFlags) -> HRESULT
-            let startup: unsafe extern "system" fn(u32, u32) -> windows_core::HRESULT = std::mem::transmute(startup);
-            let _ = startup(windows::Win32::Media::MediaFoundation::MF_VERSION, windows::Win32::Media::MediaFoundation::MFSTARTUP_FULL);
+        if !mf_keep_started() {
+            return None;
         }
         let play = crate::load_system_dll(w!("mfplay.dll")).ok()?;
         let f = GetProcAddress(play, s!("MFPCreateMediaPlayer"))?;

@@ -1,6 +1,7 @@
 //! Arşiv görüntüleyici: içeriği ağaç olarak (klasörler açılır/kapanır), özet satırı
 //! ("ZIP arşivi, N klasör ve M dosya"), sıkıştırılmış/açılmış boyut; "rustyfiles'ta aç" Diğer'de.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -198,6 +199,8 @@ pub struct ArchiveView {
     /// The shown rows (built when the tree or the open folders change, not every frame).
     rows: Option<Rc<Vec<ShownRow>>>,
     scroll: UniformListScrollHandle,
+    /// Where the list is in the window, once it was laid out.
+    place: Rc<Cell<Option<Bounds<Pixels>>>>,
     _task: Task<()>,
 }
 
@@ -233,7 +236,7 @@ impl ArchiveView {
                 cx.notify();
             });
         });
-        Self { path, tree: None, error: None, open: HashSet::new(), rows: None, scroll: UniformListScrollHandle::new(), _task: task }
+        Self { path, tree: None, error: None, open: HashSet::new(), rows: None, scroll: UniformListScrollHandle::new(), place: Default::default(), _task: task }
     }
 
     fn kind_label(&self) -> String {
@@ -265,6 +268,8 @@ fn icon_for(n: &Node) -> L {
 }
 
 const ROW_H: f32 = 26.0;
+/// Under this width the rows have no date.
+const NARROW: f32 = 420.0;
 
 impl Render for ArchiveView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -313,10 +318,14 @@ impl Render for ArchiveView {
             }
         };
         let n = list.len();
+        // (the preview pane: the size and the date would leave nothing for the name)
+        let narrow = self.place.get().is_some_and(|b| b.size.width < px(NARROW));
         let view = cx.entity().downgrade();
         v_flex()
             .size_full()
+            .relative()
             .bg(p.content_bg)
+            .child(crate::look::pane::measure(self.place.clone(), cx))
             .child(
                 v_flex()
                     .px_4()
@@ -351,16 +360,18 @@ impl Render for ArchiveView {
                                 )
                                 .child(Icon::new(icon).size(icon::MD).text_color(if is_dir { rgb(0xE8B931).into() } else { p.text_secondary }))
                                 .child(div().flex_1().min_w_0().truncate().text_color(p.text).child(crate::rtl::display_text(&name)))
-                                .child(div().w(px(90.)).flex_shrink_0().text_right().text_color(p.text_secondary).child(if is_dir {
+                                .child(div().when(!narrow, |d| d.w(px(90.))).flex_shrink_0().text_right().text_color(p.text_secondary).child(if is_dir {
                                     String::new()
                                 } else {
                                     format::size(size)
                                 }))
-                                .child(div().w(px(130.)).flex_shrink_0().text_right().text_xs().text_color(p.text_tertiary).child(if ms > 0 {
-                                    format::datetime(ms)
-                                } else {
-                                    String::new()
-                                }))
+                                .when(!narrow, |d| {
+                                    d.child(div().w(px(130.)).flex_shrink_0().text_right().text_xs().text_color(p.text_tertiary).child(if ms > 0 {
+                                        format::datetime(ms)
+                                    } else {
+                                        String::new()
+                                    }))
+                                })
                                 .when(is_dir, |d| {
                                     d.on_click(move |_, _, cx| {
                                         let _ = view.update(cx, |v, cx| {

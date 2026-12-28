@@ -5543,6 +5543,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     )));
     v.push((ag(AppearanceGroup::Preview), card(
         p,
+        L::Eye,
+        t!("Önizleme panelinde DirectLook"),
+        Some(t!("Dosyalar önizleme panelinde DirectLook'taki gibi açılır: dalga formlu müzik çalar, video, yakınlaşan resimler, metin ve arşivler")),
+        sw("preview-look", p, s.preview_look, |s, v| s.preview_look = v),
+    )));
+    v.push((ag(AppearanceGroup::Preview), card(
+        p,
         L::FileText,
         t!("PDF dosyalarını rustyfiles gösterir"),
         Some(t!("Önizleme PDF'leri DirectLook gibi kendisi çizer; kurulu PDF programının önizlemesi (araç çubuğu, araması) kullanılmaz")),

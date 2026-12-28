@@ -1,10 +1,12 @@
 //! Görüntüleyici sözleşmesi: dosyaya bakış (`Probe`), öncelik sırasıyla seçim (`pick`).
 
+use std::cell::Cell;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
-use gpui::{AnyElement, App, Modifiers, SharedString, Window};
+use gpui::{AnyElement, App, Entity, Modifiers, RenderImage, SharedString, Window};
 
 /// Dosyanın başından okunan bayt sayısı (tür tanıma için).
 pub const HEAD_LEN: usize = 16 * 1024;
@@ -111,7 +113,26 @@ pub struct MoreItem {
     pub action: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
+/// How a viewer starts in the preview pane, where it has a part of a window and the selection only passes by: a song or a video waits
+/// for Play, and goes on from where it was left.
+#[derive(Clone, Default)]
+pub struct InPane {
+    pub play: bool,
+    /// Where it starts (seconds).
+    pub from: Option<f64>,
+    /// Position and length (seconds), kept up to date by the viewer: the pane reads them when it lets the file go.
+    pub place: Rc<Cell<(f64, f64)>>,
+}
+
 pub trait Viewer: 'static {
+    /// Said before `prepare` when the viewer is for the preview pane (`crate::look::pane`).
+    fn in_pane(&mut self, _pane: InPane) {}
+    /// The file's thumbnail, for the pane's viewer to show until it has a picture of its own.
+    fn set_poster(&mut self, _poster: &Arc<RenderImage>, _cx: &mut App) {}
+    /// The player, when the file is a song or a video.
+    fn media(&self) -> Option<Entity<super::viewers::video::MediaView>> {
+        None
+    }
     fn name(&self) -> &'static str;
     fn priority(&self) -> i32;
     fn can_handle(&self, f: &Probe) -> bool;

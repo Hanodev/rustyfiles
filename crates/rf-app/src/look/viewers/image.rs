@@ -16,7 +16,7 @@ use rf_win::look::decode::DecodedSource;
 use rf_win::thumbs::Bgra;
 
 use super::zoom;
-use crate::look::viewer::{MoreItem, Prepared, Probe, ThemeChoice, Viewer};
+use crate::look::viewer::{InPane, Loaded, MoreItem, Prepared, Probe, ThemeChoice, Viewer};
 use crate::look::config::LookSettings;
 use crate::settings::LookImageTheme;
 use crate::t;
@@ -36,9 +36,31 @@ const RAW_PREVIEW_SIDE: u32 = 2560;
 pub struct ImageViewer {
     view: Option<Entity<ImageView>>,
     active: Option<Rc<Cell<bool>>>,
+    /// In the preview pane, see `Viewer::in_pane`.
+    pane: bool,
+    /// The picture's size read off the UI thread, see `Viewer::loader`.
+    dims: Option<Option<(u32, u32)>>,
+}
+
+/// The size in the file's header; none for a RAW, whose picture says it later.
+fn header_size(f: &Probe) -> Option<(u32, u32)> {
+    if rf_win::look::decode::is_raw(&f.ext) { None } else { rf_win::look::decode::dimensions(&f.path) }
 }
 
 impl Viewer for ImageViewer {
+    fn in_pane(&mut self, _pane: InPane) {
+        self.pane = true;
+    }
+    fn set_poster(&mut self, poster: &Arc<RenderImage>, cx: &mut App) {
+        let Some(v) = &self.view else { return };
+        v.update(cx, |v, _| v.poster = Some(poster.clone()));
+    }
+    fn loader(&self) -> Option<fn(&Probe) -> Loaded> {
+        Some(|f| Box::new(header_size(f)))
+    }
+    fn take_loaded(&mut self, loaded: Loaded) {
+        self.dims = loaded.downcast().ok().map(|d| *d);
+    }
     fn name(&self) -> &'static str {
         "image"
     }
@@ -52,12 +74,13 @@ impl Viewer for ImageViewer {
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
         let name = super::file_name(&f.path);
         let raw = rf_win::look::decode::is_raw(&f.ext);
-        let dims = if raw { None } else { rf_win::look::decode::dimensions(&f.path) };
+        let dims = self.dims.take().unwrap_or_else(|| header_size(f));
         let path = f.path.clone();
         self.cleanup();
         let active = Rc::new(Cell::new(true));
         self.active = Some(active.clone());
-        self.view = Some(cx.new(|cx| ImageView::new(path, dims, raw, active, cx)));
+        let pane = self.pane;
+        self.view = Some(cx.new(|cx| ImageView { pane, ..ImageView::new(path, dims, raw, active, cx) }));
         let (w, h) = dims.map_or((800.0, 600.0), |(w, h)| (w as f32, h as f32));
         let title = match dims {
             // (a design file's picture is its preview, not the design's size)
@@ -206,6 +229,12 @@ pub struct ImageView {
     show_exif: bool,
     raw_detail: Option<Task<()>>,
     pending_actions: PendingActions,
+    /// Shown in the preview pane: a part of the window, not all of it.
+    pane: bool,
+    /// Where this view is in the window, once it was laid out (the pane only).
+    place: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The pane's thumbnail, shown until the file's own picture is there.
+    poster: Option<Arc<RenderImage>>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -372,6 +401,9 @@ impl ImageView {
             show_exif: false,
             raw_detail: None,
             pending_actions: PendingActions::default(),
+            pane: false,
+            place: Default::default(),
+            poster: None,
             _tasks: Vec::new(),
         };
         // pencere kapanınca ya da başka dosyaya geçilince GPU dokuları bırakılır
@@ -709,6 +741,18 @@ impl ImageView {
         }));
     }
 
+    /// The room of the picture: the window, or the view's own box in the preview pane (nothing until it was laid out).
+    fn area_of(&self, window: &Window) -> (f32, f32) {
+        let s = if self.pane { self.place.get().map_or_else(Size::default, |b| b.size) } else { window.viewport_size() };
+        (f32::from(s.width), f32::from(s.height))
+    }
+
+    /// `at` (in the window) from the view's own corner.
+    fn from_corner(&self, at: Point<Pixels>) -> (f32, f32) {
+        let corner = self.place.get().filter(|_| self.pane).map_or_else(Point::default, |b| b.origin);
+        (f32::from(at.x - corner.x), f32::from(at.y - corner.y))
+    }
+
     /// Şu anki ölçek, sığdırma ölçeği ve gösterilen boyut.
     fn layout(&self, area: (f32, f32)) -> Option<(f32, f32, (f32, f32))> {
         let dims = self.dims?;
@@ -718,22 +762,18 @@ impl ImageView {
     }
 }
 
-fn area_of(window: &Window) -> (f32, f32) {
-    let s = window.viewport_size();
-    (f32::from(s.width), f32::from(s.height))
-}
 
 impl Render for ImageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let light = cx.global::<LookSettings>().look_image_theme == LookImageTheme::Light;
         let (bg, fg) = if light { (rgb(0xf3f3f3), rgb(0x1a1a1a)) } else { (rgb(0x1c1c1c), rgb(0xf0f0f0)) };
-        let area = area_of(window);
-        let layout = self.layout(area);
+        let area = self.area_of(window);
+        let layout = self.layout(area).filter(|_| area.0 > 0.0);
         if let Some((_, _, shown)) = layout {
             self.offset = zoom::clamp_offset(self.offset, shown, area);
         }
         let (ox, oy) = self.offset;
-        let image = self.frames.get(self.frame).cloned().or_else(|| self.thumb.clone());
+        let image = self.frames.get(self.frame).cloned().or_else(|| self.thumb.clone()).or_else(|| self.poster.clone());
         let label = self.label_until.filter(|t| Instant::now() < *t).and(layout).map(|(z, ..)| format!("{:.0}%", z * 100.0));
 
         let mut root = div()
@@ -741,7 +781,9 @@ impl Render for ImageView {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(bg)
+            // (the pane has a colour of its own behind its pictures)
+            .when(!self.pane, |d| d.bg(bg))
+            .when(self.pane, |d| d.child(crate::look::pane::measure(self.place.clone(), cx)))
             .on_scroll(cx.listener(|v, ev: &ScrollEvent, window, cx| {
                 // çentik: Windows'ta 3 satır (yumuşak kaydırma bunu parçalara bölerek gönderir);
                 // dokunmatik yüzeyin piksel kaydırmasında ~100 piksel
@@ -753,10 +795,14 @@ impl Render for ImageView {
                 if dy == 0.0 {
                     return;
                 }
-                let area = area_of(window);
+                // (the wheel zooms the picture; the pane around it does not scroll too)
+                if v.pane {
+                    cx.stop_propagation();
+                }
+                let area = v.area_of(window);
                 let Some((z, fit, _)) = v.layout(area) else { return };
                 let nz = zoom::step(z, fit, dy);
-                let cursor = (f32::from(ev.position.x), f32::from(ev.position.y));
+                let cursor = v.from_corner(ev.position);
                 v.offset = zoom::zoom_offset(v.offset, cursor, z, nz);
                 v.zoom = if (nz - fit).abs() < 1e-6 { None } else { Some(nz) };
                 v.show_label(cx);
@@ -836,7 +882,7 @@ impl Render for ImageView {
                     .children(self.exif.iter().map(|(k, v)| h_flex().gap_2().child(div().opacity(0.7).child(k.clone())).child(v.clone()))),
             );
         }
-        root.when(matches!(self.state, State::Loading) && self.thumb.is_none(), |d| {
+        root.when(matches!(self.state, State::Loading) && self.thumb.is_none() && self.poster.is_none(), |d| {
             d.child(div().absolute().inset_0().flex().items_center().justify_center().text_color(fg).opacity(0.6).child(t!("Yükleniyor…")))
         })
     }

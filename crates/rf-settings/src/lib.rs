@@ -2085,6 +2085,9 @@ pub struct Settings {
     /// PDF program (issue 5047: Adobe's takes a while for every file). Off: that handler may have a search and a toolbar of its own.
     /// On by default on Linux, which has no such handler: a PDF would never be shown there otherwise.
     pub preview_pdf_own: bool,
+    /// The preview pane shows files with DirectLook's viewers (its music and video player, its zooming picture, its text) instead of
+    /// its own. Off by default.
+    pub preview_look: bool,
     /// Folder sizes also on network drives and shares (a discussion of 2026-11-30: off keeps the network quiet while local folders
     /// are measured). Only counts while `calculate_folder_sizes` is on.
     pub folder_sizes_on_network: bool,
@@ -3283,6 +3286,7 @@ impl Default for Settings {
             folder_sizes_button: false,
             preview_folder_size_on_request: false,
             preview_compare: false,
+            preview_look: false,
             preview_pdf_own: cfg!(target_os = "linux"),
             folder_sizes_on_network: true,
             folder_sizes_everything: false,

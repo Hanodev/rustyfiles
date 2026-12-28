@@ -15,6 +15,8 @@ const READ_MAX: u64 = 16 << 20;
 pub struct CsvViewer {
     table: Option<std::rc::Rc<Table>>,
     error: Option<String>,
+    /// The file read off the UI thread, see `Viewer::loader`.
+    loaded: Option<std::io::Result<Table>>,
 }
 
 struct Table {
@@ -126,8 +128,14 @@ impl Viewer for CsvViewer {
     fn can_handle(&self, f: &Probe) -> bool {
         f.is_file() && EXTENSIONS.contains(&f.ext.as_str())
     }
+    fn loader(&self) -> Option<fn(&Probe) -> crate::look::viewer::Loaded> {
+        Some(|f| Box::new(load(&f.path)))
+    }
+    fn take_loaded(&mut self, loaded: crate::look::viewer::Loaded) {
+        self.loaded = loaded.downcast().ok().map(|t| *t);
+    }
     fn prepare(&mut self, f: &Probe, _cx: &mut App) -> Prepared {
-        match load(&f.path) {
+        match self.loaded.take().unwrap_or_else(|| load(&f.path)) {
             Ok(t) => self.table = Some(std::rc::Rc::new(t)),
             Err(e) => self.error = Some(e.to_string()),
         }

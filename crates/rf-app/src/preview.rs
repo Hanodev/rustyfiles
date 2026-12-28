@@ -13,11 +13,16 @@ use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use crate::icons::{self, Category};
 use crate::image_cache::ImageCache;
 use crate::look::viewers::rd_video::RdVideo;
+use crate::look::viewers::video::PaneFit;
 use crate::theme::{self, Palette};
+use look::{Kind, Part};
 
 // the same pane laid out for a wide and low box (setting preview_position = bottom)
 #[path = "preview_wide.rs"]
 mod wide;
+// DirectLook's viewers in the pane (setting preview_look)
+#[path = "preview_look.rs"]
+mod look;
 
 const TEXT_LIMIT: usize = 48 * 1024;
 /// A longer line is shown in pieces (see `break_long_lines`).
@@ -78,6 +83,14 @@ pub struct Preview {
     scroll: ScrollHandle,
     /// The selected PDF drawn here (setting `preview_pdf_own`) instead of by the installed PDF program's preview handler.
     pdf: Option<(PathBuf, OwnPdf)>,
+    /// The file in DirectLook's viewer (setting `preview_look`).
+    look: Option<look::Look>,
+    look_box: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    look_focus: FocusHandle,
+    /// What had the keys before DirectLook's text took them.
+    look_back: Option<FocusHandle>,
+    /// The file came right after another: the arrows walk through the list.
+    stepping: bool,
     /// What the hosted preview handler currently shows: (file, screen rect).
     host: Option<(PathBuf, [i32; 4])>,
     /// Pane hidden or covered by a dialog/flyout: the host window must not show.
@@ -437,6 +450,11 @@ impl Preview {
             target: None,
             text: None,
             pdf: None,
+            look: None,
+            look_box: Default::default(),
+            look_focus: cx.focus_handle(),
+            look_back: None,
+            stepping: false,
             spans: None,
             folder_size: None,
             refreshed: false,
@@ -513,6 +531,7 @@ impl Preview {
     pub fn enter_large(&mut self, pair: Option<(PathBuf, PathBuf)>, cx: &mut Context<Self>) {
         self.large = true;
         self.hold_picture(cx);
+        self.look_resized(cx);
         if let Some(pair) = pair {
             self.set_pair(Some(pair.clone()), true, cx);
             if self.diff.is_none() {
@@ -527,11 +546,13 @@ impl Preview {
     pub fn leave_large(&mut self, stays: bool, cx: &mut Context<Self>) {
         self.large = false;
         self.hold_picture(cx);
+        self.look_resized(cx);
         if std::mem::take(&mut self.large_diff) {
             self.diff = None;
         }
         if !stays {
             self.stop_player();
+            self.drop_look();
         }
         cx.notify();
     }
@@ -548,6 +569,7 @@ impl Preview {
     fn start_diff(&mut self, pair: (PathBuf, PathBuf), cx: &mut Context<Self>) {
         // a song or a video of the file under the cursor stops: the pane no longer shows it
         self.stop_player();
+        self.drop_look();
         let (left, right) = pair.clone();
         let view = cx.new(|cx| crate::look::viewers::compare::CompareView::new(left, right, cx));
         self.diff = Some((pair, view));
@@ -637,14 +659,18 @@ impl Preview {
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
         let real = self.real_of(&path);
         let pdf = self.own_pdf(real.as_ref(), &e, p.hover, cx);
-        let handler = pdf.is_none() && !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
-        let text = self.text.as_ref().filter(|(tp, _)| *tp == path).map(|(_, t)| t.clone());
+        let look = if pdf.is_none() { self.look_part(&path, &e, real.as_ref(), PaneFit::Big, window, cx) } else { Part::None };
+        let ours = !matches!(look, Part::None);
+        let handler = !ours && pdf.is_none() && !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
+        let text = self.text.as_ref().filter(|(tp, _)| *tp == path && !ours).map(|(_, t)| t.clone());
         // audio / video: our player, as in the pane
-        let playable = !handler && self.playable(&path, &e);
+        let playable = !ours && !handler && self.playable(&path, &e);
         let video = matches!(cat, Category::Video);
         self.maybe_autoplay(&path, cat, playable, real.as_ref(), window, cx);
         let video_on = playable && video && !self.is_hidden() && self.player.as_ref().is_some_and(|pl| pl.path == path && pl.started);
-        let visual: AnyElement = if video_on {
+        let visual: AnyElement = if let Part::Shown { body, .. } = look {
+            body
+        } else if video_on {
             let me = cx.entity().downgrade();
             let hp = path.clone();
             div()
@@ -695,7 +721,7 @@ impl Preview {
                         .child(code_text(&t, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx)),
                 })
                 .into_any_element()
-        } else if let Some((_, x)) = self.extra.as_ref().filter(|(xp, _)| *xp == path) {
+        } else if let Some((_, x)) = self.extra.as_ref().filter(|(xp, _)| *xp == path && !ours) {
             let inside = render_extra_sized(&p, x, true);
             self.hide_host();
             div().size_full().overflow_hidden().child(inside).into_any_element()
@@ -783,9 +809,10 @@ impl Preview {
     }
 
     /// The workspace reports each frame whether the pane is shown and uncovered.
-    pub fn set_occluded(&mut self, occluded: bool) {
+    pub fn set_occluded(&mut self, occluded: bool, cx: &mut Context<Self>) {
         if occluded && !self.occluded {
             self.hide_host();
+            self.cover_look(cx);
             self._autoplay_task = None;
             // a video window would float over the menu / dialog: stop (audio may keep playing)
             if self.player.as_ref().is_some_and(|pl| pl.rect.is_some()) {
@@ -805,6 +832,7 @@ impl Preview {
         }
         self.window_hidden = hidden;
         if hidden {
+            self.cover_look(cx);
             let had_host = self.host.take().is_some();
             self._autoplay_task = None;
             if self.player.as_ref().is_some_and(|pl| pl.rect.is_some()) {
@@ -856,6 +884,7 @@ impl Preview {
     pub fn release_drive(&mut self, letter: char, cx: &mut Context<Self>) {
         if self.target.as_ref().is_some_and(|(p, _)| crate::workspace::on_drive(p, letter)) {
             self.hide_host();
+            self.drop_look();
             self.set_target(None, cx);
             cx.notify();
         }
@@ -1295,7 +1324,10 @@ impl Preview {
     /// The box a PDF is drawn in by rustyfiles itself: its pages, or nothing yet while it is opened (off the interface thread).
     /// None when it is not ours to draw. `real`: the file on disk.
     fn own_pdf(&mut self, real: Option<&PathBuf>, e: &Entry, bg: Hsla, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let real = real.filter(|_| own_pdf_for(cx.global::<crate::settings::Settings>().preview_pdf_own, e))?;
+        let real = real.filter(|_| {
+            let s = cx.global::<crate::settings::Settings>();
+            own_pdf_for(s.preview_pdf_own || s.preview_look, e)
+        })?;
         if self.pdf.as_ref().is_none_or(|(p, _)| p != real) {
             let path = real.clone();
             let open = cx.background_spawn(async move { crate::look::viewers::pdf::open_pdf(path, std::time::Duration::from_secs(120)) });
@@ -1490,6 +1522,8 @@ impl Preview {
                 });
             }));
         }
+        self.drop_look();
+        self.stepping = self.changed_at.elapsed() < std::time::Duration::from_millis(250);
         self.target = target;
         self.changed_at = std::time::Instant::now();
         if let Some((_, e)) = &self.target {
@@ -2011,8 +2045,10 @@ impl Preview {
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
         let real = self.real_of(&path);
         let pdf = self.own_pdf(real.as_ref(), &e, p.hover, cx);
-        let handler = pdf.is_none() && !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
-        let playable = !handler && self.playable(&path, &e);
+        let look = if pdf.is_none() { self.look_part(&path, &e, real.as_ref(), PaneFit::Column, window, cx) } else { Part::None };
+        let ours = !matches!(look, Part::None);
+        let handler = !ours && pdf.is_none() && !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
+        let playable = !ours && !handler && self.playable(&path, &e);
         let video = matches!(cat, Category::Video);
         self.maybe_autoplay(&path, cat, playable, real.as_ref(), window, cx);
         let video_on = playable && video && !self.is_hidden() && self.player.as_ref().is_some_and(|pl| pl.path == path && pl.started);
@@ -2020,12 +2056,19 @@ impl Preview {
         // rustyfiles Discord: "full half of the screen view would make it work like Windows"); a text or an archive's list below
         // keeps the fixed sizes.
         let fill = !cx.global::<crate::settings::Settings>().preview_details
-            && !self.text.as_ref().is_some_and(|(tp, _)| *tp == path)
-            && !self.extra.as_ref().is_some_and(|(xp, _)| *xp == path);
+            && (ours || !self.text.as_ref().is_some_and(|(tp, _)| *tp == path) && !self.extra.as_ref().is_some_and(|(xp, _)| *xp == path));
+        // (the music player is as high as it needs, and has no line to drag)
+        let music = matches!(look, Part::Shown { kind: Kind::Music, .. });
         // The picture's height at the right: dragged from the line under it (issue 1133); a document page starts taller than a picture.
-        let picture_default = if handler || pdf.is_some() { rf_core::previewpane::PICTURE_HANDLER_DEFAULT_H } else { rf_core::previewpane::PICTURE_DEFAULT_H };
+        let picture_default = if handler || pdf.is_some() || matches!(look, Part::Shown { kind: Kind::Page, .. }) { rf_core::previewpane::PICTURE_HANDLER_DEFAULT_H } else { rf_core::previewpane::PICTURE_DEFAULT_H };
         let picture_h = rf_core::previewpane::stored_picture_height(cx.global::<crate::settings::Settings>().preview_picture_height, picture_default);
-        let visual_box: AnyElement = if video_on {
+        let visual_box: AnyElement = if let Part::Shown { body, .. } = look {
+            div()
+                .w_full()
+                .map(|d| if music { d.flex_shrink_0() } else if fill { d.flex_1().min_h(px(232.)) } else { d.h(px(picture_h)).flex_shrink_0() })
+                .child(body)
+                .into_any_element()
+        } else if video_on {
             // our player draws the video here (its own window, kept over this box)
             let me = cx.entity().downgrade();
             let hp = path.clone();
@@ -2109,10 +2152,10 @@ impl Preview {
                 .into_any_element()
         };
         // a text file whose text is shown: no big type icon above it, the text takes the room (issue 800)
-        let text_only = !playable && !icons::has_thumbnail(&e) && self.text.as_ref().is_some_and(|(tp, _)| *tp == path);
+        let text_only = !ours && !playable && !icons::has_thumbnail(&e) && self.text.as_ref().is_some_and(|(tp, _)| *tp == path);
         // A horizontal line under the picture starts a drag that makes the picture taller or shorter (issue 1133). Where the picture
         // fills the pane (no file details) there is no line: it already takes the pane's whole height.
-        let resizable_picture = !fill && !text_only;
+        let resizable_picture = !fill && !text_only && !music;
         col = col
             .when(!text_only, |c| {
                 if !resizable_picture {
@@ -2141,7 +2184,7 @@ impl Preview {
             );
 
         if let Some((tp, text)) = &self.text {
-            if *tp == path {
+            if *tp == path && !ours {
                 col = col.child(
                     div()
                         .id("preview-text")
@@ -2164,7 +2207,7 @@ impl Preview {
             }
         }
         if let Some((xp, x)) = &self.extra {
-            if *xp == path {
+            if *xp == path && !ours {
                 col = col.child(render_extra(&p, x));
             }
         }

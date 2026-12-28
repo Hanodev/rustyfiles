@@ -21,17 +21,19 @@ impl Preview {
         // (the same decisions as the pane at the right: a Windows handler, our player, else the thumbnail or the icon)
         let real = self.real_of(&path);
         let pdf = self.own_pdf(real.as_ref(), &e, p.hover, cx);
-        let handler = pdf.is_none() && !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
-        let playable = !handler && self.playable(&path, &e);
+        let look = if pdf.is_none() { self.look_part(&path, &e, real.as_ref(), PaneFit::Low, window, cx) } else { Part::None };
+        let ours = !matches!(look, Part::None);
+        let handler = !ours && pdf.is_none() && !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
+        let playable = !ours && !handler && self.playable(&path, &e);
         let video = matches!(cat, Category::Video);
         let video_on = playable && video && !self.is_hidden() && self.player.as_ref().is_some_and(|pl| pl.path == path && pl.started);
 
-        let text = self.text.as_ref().filter(|(tp, _)| *tp == path).map(|(_, t)| t.clone());
-        let has_extra = self.extra.as_ref().is_some_and(|(xp, _)| *xp == path);
+        let text = self.text.as_ref().filter(|(tp, _)| *tp == path && !ours).map(|(_, t)| t.clone());
+        let has_extra = !ours && self.extra.as_ref().is_some_and(|(xp, _)| *xp == path);
         let has_block = text.is_some() || has_extra;
         let kind = if has_block {
             VisualKind::Compact
-        } else if handler || pdf.is_some() || (playable && video) {
+        } else if handler || ours || pdf.is_some() || (playable && video) {
             VisualKind::Wide
         } else if playable {
             // audio: the player bar stands under the picture and needs a box wide enough for it
@@ -54,7 +56,9 @@ impl Preview {
         // ---- the picture, and under it the player bar
         let bar_h = if playable { 36. + 8. } else { 0. };
         let (vw, vh) = (inner.visual_w, (inner.visual_h - bar_h).max(40.));
-        let visual: AnyElement = if video_on {
+        let visual: AnyElement = if let Part::Shown { body, .. } = look {
+            div().w(px(vw)).h(px(vh)).flex_shrink_0().child(body).into_any_element()
+        } else if video_on {
             let me = cx.entity().downgrade();
             let hp = path.clone();
             div()
@@ -188,7 +192,7 @@ impl Preview {
         } else {
             self.extra
                 .as_ref()
-                .filter(|(xp, _)| *xp == path)
+                .filter(|(xp, _)| *xp == path && !ours)
                 .map(|(_, x)| div().flex_1().min_w_0().h_full().overflow_hidden().child(render_extra_sized(&p, x, true)).into_any_element())
         };
 

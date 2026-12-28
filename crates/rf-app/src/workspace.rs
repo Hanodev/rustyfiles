@@ -5873,7 +5873,7 @@ impl Workspace {
     fn close_quick_look(&mut self, cx: &mut Context<Self>) {
         if let Some(ql) = self.quick_look.take() {
             // release the hosted preview window before the pane takes it back
-            ql.update(cx, |pv, _| pv.set_occluded(true));
+            ql.update(cx, |pv, cx| pv.set_occluded(true, cx));
         }
         crate::folder_view::QUICK_LOOK_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
         cx.notify();
@@ -15088,7 +15088,7 @@ impl Render for Workspace {
         }
         let recent_list = if overlay_open { None } else { self.render_recent_list(&p, window, cx) };
         let covered = !pane_shown || overlay_open || recent_list.is_some() || self.quick_look.is_some();
-        self.preview.update(cx, |pv, _| pv.set_occluded(covered));
+        self.preview.update(cx, |pv, cx| pv.set_occluded(covered, cx));
         // the window the shell engine's questions belong to (issue 187: they opened behind it)
         if window.is_window_active() {
             rf_win::fileops::set_dialog_owner(crate::look::window::hwnd_of(window));
@@ -15126,7 +15126,7 @@ impl Render for Workspace {
         }
         let quick_look_layer = self.quick_look.clone().map(|ql| {
             ql.update(cx, |pv, cx| {
-                pv.set_occluded(overlay_open);
+                pv.set_occluded(overlay_open, cx);
                 pv.set_target(ql_target, cx);
             });
             div()

@@ -16,6 +16,8 @@ pub struct EmailViewer {
     mail: Option<Mail>,
     paragraphs: Vec<std::sync::Arc<rf_ui::text::Rich>>,
     error: Option<String>,
+    /// The file read off the UI thread, see `Viewer::loader`.
+    loaded: Option<Result<Mail, String>>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -59,6 +61,13 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Mail> {
     })
 }
 
+fn load(path: &std::path::Path) -> Result<Mail, String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path).and_then(|file| file.take(READ_MAX).read_to_end(&mut buf)).map_err(|e| e.to_string())?;
+    parse(&buf).ok_or_else(|| t!("E-posta okunamadı").to_string())
+}
+
 impl Viewer for EmailViewer {
     fn name(&self) -> &'static str {
         "email"
@@ -69,21 +78,22 @@ impl Viewer for EmailViewer {
     fn can_handle(&self, f: &Probe) -> bool {
         f.is_file() && f.ext == "eml"
     }
+    fn loader(&self) -> Option<fn(&Probe) -> crate::look::viewer::Loaded> {
+        Some(|f| Box::new(load(&f.path)))
+    }
+    fn take_loaded(&mut self, loaded: crate::look::viewer::Loaded) {
+        self.loaded = loaded.downcast().ok().map(|m| *m);
+    }
     fn prepare(&mut self, f: &Probe, _cx: &mut App) -> Prepared {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        match std::fs::File::open(&f.path).and_then(|file| file.take(READ_MAX).read_to_end(&mut buf)) {
-            Ok(_) => match parse(&buf) {
-                Some(m) => {
-                    // Keep the existing limit on custom wrapping for very large messages.
-                    self.paragraphs = if m.body.len() <= 2 << 20 && crate::rtl::has_rtl(&m.body) {
-                        rf_ui::text::mail_paragraphs(&m.body)
-                    } else { Vec::new() };
-                    self.mail = Some(m);
-                }
-                None => self.error = Some(t!("E-posta okunamadı").to_string()),
-            },
-            Err(e) => self.error = Some(e.to_string()),
+        match self.loaded.take().unwrap_or_else(|| load(&f.path)) {
+            Ok(m) => {
+                // Keep the existing limit on custom wrapping for very large messages.
+                self.paragraphs = if m.body.len() <= 2 << 20 && crate::rtl::has_rtl(&m.body) {
+                    rf_ui::text::mail_paragraphs(&m.body)
+                } else { Vec::new() };
+                self.mail = Some(m);
+            }
+            Err(e) => self.error = Some(e),
         }
         Prepared::new((860.0, 760.0), super::file_name(&f.path))
     }

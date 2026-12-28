@@ -140,7 +140,7 @@ pub(crate) struct LoadAbort {
 }
 
 impl LoadAbort {
-    fn new(path: PathBuf) -> LoadAbort {
+    pub(crate) fn new(path: PathBuf) -> LoadAbort {
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut list = LOAD_ABORTS.lock().unwrap_or_else(|e| e.into_inner());
         list.retain(|(p, _)| *p != path);

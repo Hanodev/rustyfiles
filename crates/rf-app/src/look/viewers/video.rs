@@ -18,7 +18,7 @@ use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_player::{AudioSink, Player, PlayerState};
 
 use super::rd_video;
-use crate::look::viewer::{Prepared, Probe, Viewer};
+use crate::look::viewer::{InPane, Prepared, Probe, Viewer};
 use crate::look::config::LookSettings;
 use crate::t;
 
@@ -81,6 +81,8 @@ pub struct VideoViewer {
     view: Option<Entity<MediaView>>,
     /// The file opened off the UI thread (a network drive), see `Viewer::loader`.
     opened: Option<Opened>,
+    /// In the preview pane, see `Viewer::in_pane`.
+    pane: Option<InPane>,
 }
 
 /// The window a video asks for: its picture (pixel aspect applied) with the title bar above and
@@ -181,6 +183,20 @@ fn open_media(path: &std::path::Path) -> Opened {
 }
 
 impl Viewer for VideoViewer {
+    fn in_pane(&mut self, pane: InPane) {
+        self.pane = Some(pane);
+    }
+    fn set_poster(&mut self, poster: &Arc<RenderImage>, cx: &mut App) {
+        let Some(v) = &self.view else { return };
+        v.update(cx, |v, _| {
+            if let Some(pane) = &mut v.pane {
+                pane.poster = Some(poster.clone());
+            }
+        });
+    }
+    fn media(&self) -> Option<Entity<MediaView>> {
+        self.view.clone()
+    }
     fn name(&self) -> &'static str {
         "video"
     }
@@ -204,7 +220,8 @@ impl Viewer for VideoViewer {
         // yalnız dizin okunur (hızlı); ilk karenin çözülebildiği arka planda denenir (MediaView::new)
         let Opened(kind, prepared) = self.opened.take().unwrap_or_else(|| open_media(&f.path));
         let path = f.path.clone();
-        self.view = Some(cx.new(|cx| MediaView::new(path, kind, cx)));
+        let pane = self.pane.take();
+        self.view = Some(cx.new(|cx| MediaView::new(path, kind, pane, cx)));
         prepared
     }
     fn render(&mut self, _window: &mut Window, _cx: &mut App) -> AnyElement {
@@ -295,8 +312,117 @@ fn bgra_image(w: u32, h: u32, data: Vec<u8>) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
+/// How the preview pane shows a song: `Column` in the narrow pane at the right (as high as it needs), `Big` when Space made the pane
+/// big, `Low` in the pane at the bottom.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaneFit {
+    #[default]
+    Column,
+    Big,
+    Low,
+}
+
+/// What a player in the preview pane has beyond DirectLook's.
+struct Pane {
+    start: InPane,
+    fit: PaneFit,
+    /// The file's thumbnail, shown until there is a frame.
+    poster: Option<Arc<RenderImage>>,
+    /// Windows' player opens the file on Play: it draws in a window of its own and starts at once.
+    waiting: bool,
+    /// The part of the view that is on the screen (the pane scrolls): Windows' player draws in no more than that.
+    shown: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
+/// Where the parts of the music view go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MusicLayout {
+    /// The cover above the title instead of beside it.
+    stacked: bool,
+    cover: f32,
+    pad: f32,
+    /// No height for more than one line of text: the title and the artist share it.
+    one_line: bool,
+}
+
+/// The waveform, the times and the buttons under the cover, with the gaps around them.
+const TRANSPORT_H: f32 = 160.0;
+/// Under this width the title has no room beside the cover.
+const COVER_BESIDE_FROM_W: f32 = 420.0;
+
+impl MusicLayout {
+    const WINDOW: MusicLayout = MusicLayout { stacked: false, cover: 132.0, pad: 20.0, one_line: false };
+
+    fn in_pane(fit: PaneFit, w: f32, h: f32) -> MusicLayout {
+        match fit {
+            PaneFit::Column if w >= COVER_BESIDE_FROM_W => MusicLayout::WINDOW,
+            PaneFit::Column => MusicLayout { stacked: true, cover: (w - 24.0).clamp(80.0, 220.0), pad: 12.0, one_line: false },
+            // (the title and the artist under the cover take about 90)
+            PaneFit::Big => MusicLayout { stacked: true, cover: (h - TRANSPORT_H - 130.0).min(w - 40.0).clamp(80.0, 360.0), pad: 20.0, one_line: false },
+            // (the title, the artist and the album beside the cover take about 70)
+            PaneFit::Low => MusicLayout { stacked: false, cover: (h - TRANSPORT_H).clamp(24.0, 132.0), pad: 12.0, one_line: h < TRANSPORT_H + 70.0 },
+        }
+    }
+}
+
+/// The waveform with as many bars as `w` has room for: the loudest of the ones each stands for.
+fn bars_for(wave: &[f32], w: f32) -> Vec<f32> {
+    let n = ((w / 3.6) as usize).clamp(1, wave.len().max(1));
+    (0..n).map(|i| wave[i * wave.len() / n..(i + 1) * wave.len() / n].iter().copied().fold(0.0, f32::max)).collect()
+}
+
+/// The volume's track beside its button: what the round buttons in the middle leave it, none when that is too short to aim at.
+fn volume_track(w: f32) -> Option<f32> {
+    let left = ((w - 146.0) / 2.0 - 40.0).min(84.0);
+    (left >= 28.0).then_some(left)
+}
+
+#[cfg(test)]
+mod pane_tests {
+    use super::{MusicLayout, PaneFit, WAVE_BARS, bars_for, volume_track};
+
+    #[test]
+    fn a_narrow_pane_has_the_cover_above_the_title() {
+        assert!(MusicLayout::in_pane(PaneFit::Column, 276.0, 400.0).stacked);
+        assert_eq!(MusicLayout::in_pane(PaneFit::Column, 600.0, 400.0), MusicLayout::WINDOW);
+        for (w, h) in [(120.0, 60.0), (276.0, 200.0), (900.0, 1200.0)] {
+            for fit in [PaneFit::Column, PaneFit::Big, PaneFit::Low] {
+                let l = MusicLayout::in_pane(fit, w, h);
+                assert!((24.0..=360.0).contains(&l.cover), "{fit:?} {w} {h} {l:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_low_pane_has_the_title_and_the_artist_on_one_line() {
+        assert!(MusicLayout::in_pane(PaneFit::Low, 400.0, 175.0).one_line);
+        assert!(!MusicLayout::in_pane(PaneFit::Low, 400.0, 300.0).one_line);
+        assert!(!MusicLayout::in_pane(PaneFit::Column, 276.0, 175.0).one_line, "the pane at the right gives it the height it needs");
+    }
+
+    #[test]
+    fn the_waveform_has_no_more_bars_than_fit() {
+        let mut wave = vec![0.1; WAVE_BARS];
+        wave[75] = 1.0;
+        assert_eq!(bars_for(&wave, 540.0).len(), WAVE_BARS);
+        let narrow = bars_for(&wave, 250.0);
+        assert_eq!(narrow.len(), 69);
+        assert!(narrow.contains(&1.0), "a loud moment stays");
+        assert_eq!(bars_for(&wave, 0.0).len(), 1);
+    }
+
+    #[test]
+    fn the_volume_keeps_its_track_while_there_is_room() {
+        assert_eq!(volume_track(540.0), Some(84.0));
+        assert!(volume_track(290.0).is_some());
+        assert_eq!(volume_track(220.0), None);
+    }
+}
+
 pub struct MediaView {
     path: PathBuf,
+    /// In the preview pane: `None` in DirectLook's window.
+    pane: Option<Pane>,
     video: bool,
     mf: bool,
     failed: Option<String>,
@@ -358,11 +484,12 @@ pub struct MediaView {
 }
 
 impl MediaView {
-    fn new(path: PathBuf, kind: Kind, cx: &mut Context<Self>) -> Self {
+    fn new(path: PathBuf, kind: Kind, pane: Option<InPane>, cx: &mut Context<Self>) -> Self {
         let s = cx.global::<LookSettings>();
         let (volume, looping, muted) = (s.look_volume.clamp(0.0, 1.0), s.look_loop, s.look_muted);
         let mut v = Self {
             path: path.clone(),
+            pane: pane.map(|start| Pane { start, fit: PaneFit::default(), poster: None, waiting: false, shown: Default::default() }),
             video: false,
             mf: false,
             failed: None,
@@ -414,7 +541,7 @@ impl MediaView {
         cx.on_release(|v: &mut Self, cx| {
             v.player = None;
             v.rd = None;
-            if v.mf {
+            if v.mf && !v.waiting() {
                 rf_win::preview_host::detach_for_hide();
                 rf_win::sta::run_preview(|_| rf_win::preview_host::hide());
             }
@@ -445,7 +572,12 @@ impl MediaView {
                 p.set_volume(volume);
                 p.set_mute(self.muted);
                 p.set_loop(looping);
-                p.play();
+                if let Some(from) = self.pane.as_ref().and_then(|pane| pane.start.from) {
+                    p.seek(from);
+                }
+                if self.pane.as_ref().is_none_or(|pane| pane.start.play) {
+                    p.play();
+                }
                 self.player = Some(p);
                 self.tick(cx);
             }
@@ -454,7 +586,7 @@ impl MediaView {
                     self.dims = dims;
                 }
                 self.video = true;
-                self.start_mf(cx);
+                self.start_or_wait(cx);
             }
             Kind::Rd(fallback, probe) => {
                 self.rd_mode = true;
@@ -526,6 +658,7 @@ impl MediaView {
                     }
                 }
                 v.rd_state = Some(st);
+                v.note_place();
                 for e in events {
                     match e {
                         // the popup swallows the pointer, so what the viewer's own root does for the
@@ -563,14 +696,17 @@ impl MediaView {
         self._tasks.push(cx.spawn(async move |this, cx| {
             let Some(err) = probe.await else { return };
             let _ = this.update(cx, |v, cx| {
-                v.player = None;
+                // (Play may have been pressed in the pane meanwhile)
+                let playing = v.player.take().is_some_and(|p| p.state().playing);
+                if let Some(pane) = &mut v.pane {
+                    pane.start.play = playing;
+                }
                 if !windows_may {
                     log::info!("look: neither FilmCraft nor Windows decodes {}: {err}", v.path.display());
                     v.failed = Some(t!("Bu biçim desteklenmiyor (ne FilmCraft ne de Windows çözebildi)").to_string());
                 } else if rf_win::preview_host::is_playable(&v.path) {
                     log::info!("look: rf-player cannot decode {}, Media Foundation: {err}", v.path.display());
-                    v.opened_at = Instant::now();
-                    v.start_mf(cx);
+                    v.start_or_wait(cx);
                 } else {
                     v.failed = Some(err);
                 }
@@ -635,6 +771,7 @@ impl MediaView {
                         cx.notify();
                     }
                     v.state = st;
+                    v.note_place();
                     if !v.video || v.converting || v.target.0 == 0 {
                         return None;
                     }
@@ -670,6 +807,53 @@ impl MediaView {
                 }
             }
         }));
+    }
+
+    /// Windows' player, at once; in the pane when Play is pressed, unless it was asked for already.
+    fn start_or_wait(&mut self, cx: &mut Context<Self>) {
+        if let Some(pane) = self.pane.as_mut().filter(|pane| !pane.start.play) {
+            pane.waiting = true;
+            self.mf = true;
+            return;
+        }
+        self.opened_at = Instant::now();
+        self.start_mf(cx);
+    }
+
+    fn waiting(&self) -> bool {
+        self.pane.as_ref().is_some_and(|pane| pane.waiting)
+    }
+
+    /// Tells the pane where the playback is.
+    fn note_place(&self) {
+        let Some(pane) = &self.pane else { return };
+        let (_, position, duration) = self.play_state();
+        if duration > 0.0 {
+            pane.start.place.set((position, duration));
+        }
+    }
+
+    /// The pane's shape, said before every frame.
+    pub fn set_fit(&mut self, fit: PaneFit) {
+        if let Some(pane) = &mut self.pane {
+            pane.fit = fit;
+        }
+    }
+
+    pub fn is_video(&self) -> bool {
+        self.video
+    }
+
+    /// Whether the picture is in a window of its own, which would float over a dialog of rustyfiles.
+    pub fn in_own_window(&self) -> bool {
+        self.rd_mode || self.mf && !self.waiting()
+    }
+
+    /// Plays or pauses, whatever it does now.
+    pub fn set_playing(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.play_state().0 != on {
+            self.toggle_play(cx);
+        }
     }
 
     /// The Media Foundation route: Windows draws the video in a window of its own over ours.
@@ -718,6 +902,7 @@ impl MediaView {
             let st = rx.await.ok().flatten();
             let gone = this.update(cx, |v, cx| {
                 v.mf_state = st;
+                v.note_place();
                 // Media Foundation de açamadıysa (süre gelmedi): oynatıcı kapanır, açıklama gösterilir
                 if v.failed.is_none() && v.opened_at.elapsed() > v.mf_wait && st.is_none_or(|s| s.duration <= 0.0) {
                     v.failed = Some(t!("Bu biçim desteklenmiyor (ne FilmCraft ne de Windows çözebildi)").to_string());
@@ -757,6 +942,13 @@ impl MediaView {
     }
 
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        if let Some(pane) = self.pane.as_mut().filter(|pane| pane.waiting) {
+            pane.waiting = false;
+            pane.start.play = true;
+            self.start_or_wait(cx);
+            cx.notify();
+            return;
+        }
         if self.rd_mode {
             if let Some(rd) = &self.rd {
                 rd.toggle();
@@ -1011,6 +1203,10 @@ impl Render for MediaView {
         if !self.video {
             return self.render_audio(window, cx);
         }
+        // the pane's box is not known before its first layout, and Windows' player must not open over the whole window
+        if self.pane.is_some() && self.area.get().is_none() {
+            return div().relative().size_full().child(crate::look::pane::measure(self.area.clone(), cx)).into_any_element();
+        }
         // video: alana sığan dikdörtgen (this view's own area as last laid out; the whole
         // window until then)
         let (ox, oy, aw, ah) = match self.area.get() {
@@ -1029,7 +1225,8 @@ impl Render for MediaView {
         let k = ((vw / (dw * scale)).min(vh / (dh * scale))).min(1.0);
         self.target = (((dw * scale * k) as u32).max(2), ((dh * scale * k) as u32).max(2));
         let controls = self.controls || self.mf;
-        if std::mem::take(&mut self.want_fullscreen) {
+        // (in the pane the window is rustyfiles')
+        if std::mem::take(&mut self.want_fullscreen) && self.pane.is_none() {
             window.toggle_fullscreen();
         }
         let mut root = div()
@@ -1045,6 +1242,10 @@ impl Render for MediaView {
                 v.show_controls(cx);
             }))
             .on_scroll(cx.listener(|v, ev: &ScrollEvent, _, cx| {
+                // (the wheel is the volume here: the pane does not scroll too)
+                if v.pane.is_some() {
+                    cx.stop_propagation();
+                }
                 let dy = match ev.delta {
                     ScrollDelta::Pixels(p) => f32::from(p.y) / 100.0,
                     ScrollDelta::Lines(l) => l.y / 3.0,
@@ -1058,7 +1259,7 @@ impl Render for MediaView {
             // click count keeps growing while clicks come quickly: every even one is a second.)
             .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, window, cx| {
                 v.toggle_play(cx);
-                if ev.click_count % 2 == 0 {
+                if ev.click_count % 2 == 0 && v.pane.is_none() {
                     window.toggle_fullscreen();
                 }
             }));
@@ -1073,10 +1274,27 @@ impl Render for MediaView {
             ((wx + (aw + dw) / 2.0) * scale) as i32,
             ((wy + (ah - 48.0 + dh.min(ah - 48.0)) / 2.0) * scale) as i32,
         ];
+        // the part of it on the screen, when the pane is scrolled; nothing of it shows: out of the way
+        let rect = match self.pane.as_ref().and_then(|pane| pane.shown.get()) {
+            Some(s) => {
+                let at = |v: Pixels, origin: Pixels| ((f32::from(origin) + f32::from(v)) * scale) as i32;
+                let from = window.bounds().origin;
+                let r = [rect[0].max(at(s.left(), from.x)), rect[1].max(at(s.top(), from.y)), rect[2].min(at(s.right(), from.x)), rect[3].min(at(s.bottom(), from.y))];
+                if r[2] > r[0] && r[3] > r[1] { r } else { [-32000, -32000, -31999, -31999] }
+            }
+            None => rect,
+        };
         let area = self.area.clone();
+        let shown = self.pane.as_ref().map(|pane| pane.shown.clone());
         root = root.child(
             canvas(
                 move |b, window, _| {
+                    if let Some(shown) = &shown {
+                        let part = Some(b.intersect(&window.content_mask().bounds));
+                        if shown.replace(part) != part {
+                            window.refresh();
+                        }
+                    }
                     if area.get() != Some(b) {
                         area.set(Some(b));
                         window.refresh();
@@ -1097,9 +1315,10 @@ impl Render for MediaView {
                     self.rd_open(owner, rect, cx);
                 }
             }
-        } else if self.mf {
+        } else if self.mf && !self.waiting() {
             if self.mf_rect != Some(rect) {
                 let first = self.mf_rect.is_none();
+                let from = self.pane.as_ref().and_then(|pane| pane.start.from);
                 self.mf_rect = Some(rect);
                 let owner = crate::look::window::hwnd_of(window);
                 self.mf_owner = owner;
@@ -1113,13 +1332,13 @@ impl Render for MediaView {
                 }
                 rf_win::sta::run_preview(move |_| {
                     if first {
-                        rf_win::preview_host::media_play(owner, &path, Some(r));
+                        rf_win::preview_host::media_play_from(owner, &path, Some(r), from);
                     } else {
                         rf_win::preview_host::media_reposition(r);
                     }
                 });
             }
-        } else if let Some(img) = self.image.clone() {
+        } else if let Some(img) = self.image.clone().or_else(|| self.pane.as_ref()?.poster.clone()) {
             root = root.child(
                 gpui::img(img)
                     .absolute()
@@ -1166,8 +1385,15 @@ impl MediaView {
         });
         let artist = field("Sanatçı");
         let album = field("Albüm");
+        let layout = match &self.pane {
+            None => MusicLayout::WINDOW,
+            Some(pane) => {
+                let size = self.area.get().map_or_else(Size::default, |b| b.size);
+                MusicLayout::in_pane(pane.fit, f32::from(size.width), f32::from(size.height))
+            }
+        };
         let art = div()
-            .size(px(132.))
+            .size(px(layout.cover))
             .flex_shrink_0()
             .rounded(px(10.))
             .overflow_hidden()
@@ -1181,17 +1407,21 @@ impl MediaView {
                     .bg(accent.opacity(0.16))
                     .border_1()
                     .border_color(accent.opacity(0.28))
-                    .child(Icon::new(L::Music).size(px(48.)).text_color(accent))
+                    .child(Icon::new(L::Music).size(px(layout.cover * 0.36)).text_color(accent))
                     .into_any_element(),
             });
-        let head = h_flex()
-            .gap_4()
+        let head = if layout.stacked { v_flex().gap_3().w_full() } else { h_flex().gap_4() }
             .items_center()
             .child(art)
             .child(
+                if layout.one_line {
+                    let line = artist.map_or(title.clone(), |a| format!("{title} · {a}"));
+                    div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(line)
+                } else {
                 v_flex()
-                    .flex_1()
                     .min_w_0()
+                    .when(!layout.stacked, |d| d.flex_1())
+                    .when(layout.stacked, |d| d.w_full().items_center().text_center())
                     .gap_1()
                     // (a title of one long word, a file's name with no spaces, cannot wrap: it is cut with "…" on one line)
                     .map(|d| {
@@ -1200,9 +1430,33 @@ impl MediaView {
                     })
                     .when_some(artist, |d, a| d.child(div().text_sm().text_color(p.text_secondary).truncate().child(a)))
                     .when_some(album, |d, a| d.child(div().text_xs().text_color(p.text_tertiary).truncate().child(a)))
-                    .when_some(lyric, |d, l| d.child(div().pt_2().text_sm().text_color(accent).child(l))),
+                    .when_some(lyric, |d, l| d.child(div().pt_2().text_sm().text_color(accent).child(l)))
+                },
             );
-        v_flex().size_full().px_5().pt_4().pb_3().gap_3().child(head).child(div().flex_1()).child(self.render_music_transport(&p, accent, cx)).into_any_element()
+        let Some(pane) = &self.pane else {
+            return v_flex().size_full().px_5().pt_4().pb_3().gap_3().child(head).child(div().flex_1()).child(self.render_music_transport(&p, accent, MUSIC_WINDOW.0 - 40.0, cx)).into_any_element();
+        };
+        let fit = pane.fit;
+        let measure = crate::look::pane::measure(self.area.clone(), cx);
+        let Some(area) = self.area.get() else { return div().relative().w_full().h(px(300.)).child(measure).into_any_element() };
+        // (a very wide pane keeps the buttons near the cover)
+        let w = (f32::from(area.size.width) - 2.0 * layout.pad).clamp(1.0, 640.0);
+        div()
+            .relative()
+            .w_full()
+            .when(fit != PaneFit::Column, |d| d.h_full().flex().flex_col().justify_center())
+            .items_center()
+            .child(measure)
+            .child(
+                v_flex()
+                    .w(px(w))
+                    .mx_auto()
+                    .py(px(if layout.one_line { 6. } else { 12. }))
+                    .when(!layout.one_line, |d| d.gap_3())
+                    .child(head)
+                    .child(self.render_music_transport(&p, accent, w, cx)),
+            )
+            .into_any_element()
     }
 
     /// Where the playback is: (playing, position, duration) from whichever route plays.
@@ -1217,8 +1471,8 @@ impl MediaView {
     }
 
     /// The music view's timeline (the waveform: the played part in the accent) and its transport row: the times at the ends,
-    /// loop, back 10 s, the round play button, forward 10 s, the volume.
-    fn render_music_transport(&self, p: &crate::theme::Palette, accent: Hsla, cx: &mut Context<Self>) -> AnyElement {
+    /// loop, back 10 s, the round play button, forward 10 s, the volume. `w`: the room it has.
+    fn render_music_transport(&self, p: &crate::theme::Palette, accent: Hsla, w: f32, cx: &mut Context<Self>) -> AnyElement {
         let (playing, pos, dur) = self.play_state();
         let reported = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
         let held = self.seek_hold.filter(|(f, at)| at.elapsed() < SEEK_HOLD && (reported - f).abs() > 0.01).map(|(f, _)| f);
@@ -1231,9 +1485,10 @@ impl MediaView {
         let line: AnyElement = if self.wave.is_empty() {
             div().w_full().h(px(4.)).rounded_full().bg(rest).child(div().h_full().w(relative(shown as f32)).rounded_full().bg(accent)).into_any_element()
         } else {
-            let n = self.wave.len();
+            let bars = bars_for(&self.wave, w);
+            let n = bars.len();
             let mut row = h_flex().size_full().items_center().gap(px(2.));
-            for (i, &a) in self.wave.iter().enumerate() {
+            for (i, a) in bars.into_iter().enumerate() {
                 let played = (i as f64 + 0.5) / n as f64 <= shown;
                 row = row.child(div().flex_1().h(relative(0.12 + 0.88 * a)).rounded_full().bg(if played { accent } else { rest }));
             }
@@ -1315,11 +1570,11 @@ impl MediaView {
                 }
                 cx.notify();
             })))
-            .child(
+            .children(volume_track(w).map(|track| {
                 div()
                     .id("music-volume")
                     .relative()
-                    .w(px(84.))
+                    .w(px(track))
                     .h(px(20.))
                     .flex()
                     .items_center()
@@ -1331,8 +1586,8 @@ impl MediaView {
                             v.set_volume(f32::from(ev.position.x - b.origin.x) / f32::from(b.size.width).max(1.0), cx);
                         }
                         cx.stop_propagation();
-                    })),
-            );
+                    }))
+            }));
         v_flex()
             .id("look-music-transport")
             .w_full()
