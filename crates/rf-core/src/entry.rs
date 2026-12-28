@@ -96,19 +96,12 @@ impl Entry {
 pub struct Picks {
     /// Extensions (lower case) of the types chosen; empty = every type.
     pub exts: std::collections::BTreeSet<String>,
-    /// The files of `exts` are left out instead of being the only ones.
-    pub without_exts: bool,
-    /// Changed at this time or later.
-    pub since_ms: Option<i64>,
-    /// `since_ms` is about the time a file was created.
-    pub by_created: bool,
-    /// The smallest and the largest size of each step chosen; empty = every size.
-    pub sizes: Vec<(u64, u64)>,
+    /// What was set with "+ Filter"; every rule has to keep a file.
+    pub rules: Vec<crate::rules::Rule>,
     /// The files that have a tag chosen; `None` = tags do not matter.
     pub tagged: Option<Tagged>,
     /// The files of `tagged` are left out instead of being the only ones.
     pub without_tagged: bool,
-    pub without_folders: bool,
 }
 
 /// Which files have a tag chosen.
@@ -135,13 +128,11 @@ impl Picks {
     }
 
     fn keeps(&self, e: &Entry) -> bool {
-        if e.is_dir() {
-            return !self.without_folders;
+        if !self.rules.iter().all(|rule| rule.keeps(e)) {
+            return false;
         }
-        let changed = if self.by_created { e.created_ms } else { e.modified_ms };
-        (self.exts.is_empty() || self.exts.contains(&*e.ext) != self.without_exts)
-                && self.since_ms.is_none_or(|since| changed >= since)
-                && (self.sizes.is_empty() || self.sizes.iter().any(|(least, most)| (*least..=*most).contains(&e.size)))
+        e.is_dir()
+            || (self.exts.is_empty() || self.exts.contains(&*e.ext))
                 && match &self.tagged {
                     Some(Tagged::Names(names)) => names.contains(&e.name.to_lowercase()) != self.without_tagged,
                     Some(Tagged::Paths(_)) | None => true,
@@ -188,7 +179,7 @@ impl Filter {
     pub fn filter_indices(&self, entries: &[Entry], sorted: &[u32]) -> Vec<u32> {
         const SPREAD_FROM: usize = 20_000;
         let plan = self.prepare();
-        let expensive = !self.query.is_empty() || !self.patterns.is_empty() || !self.hide_names.is_empty();
+        let expensive = !self.query.is_empty() || !self.patterns.is_empty() || !self.hide_names.is_empty() || !self.picks.rules.is_empty();
         if expensive && sorted.len() >= SPREAD_FROM && rayon::current_num_threads() > 1 {
             use rayon::prelude::*;
             sorted.par_iter().copied().filter(|&i| plan.accepts(&entries[i as usize])).collect()
@@ -702,6 +693,7 @@ mod fold_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::{NameTest, Rule, words};
 
     #[test]
     fn ext_parsing() {
@@ -811,10 +803,8 @@ mod tests {
             Filter { patterns: "*.txt".into(), folders_only: true, ..Default::default() },
             Filter { folders_only: true, ..Default::default() },
             Filter { picks: Picks { exts: ["pdf".to_string(), "jpg".into()].into(), ..Default::default() }, ..Default::default() },
-            Filter { picks: Picks { since_ms: Some(1), ..Default::default() }, ..Default::default() },
-            Filter { picks: Picks { sizes: vec![(1, 10)], ..Default::default() }, ..Default::default() },
-            Filter { picks: Picks { exts: ["pdf".to_string()].into(), without_exts: true, ..Default::default() }, ..Default::default() },
-            Filter { picks: Picks { without_folders: true, ..Default::default() }, ..Default::default() },
+            Filter { picks: Picks { rules: vec![Rule::Size { least: 1, most: 10, not: false }], ..Default::default() }, ..Default::default() },
+            Filter { picks: Picks { rules: vec![Rule::FilesOnly, Rule::Name { test: NameTest::Has(words("o")), not: true }], ..Default::default() }, ..Default::default() },
             Filter { picks: Picks { tagged: Some(Tagged::Names(std::sync::Arc::new(["notes-1.txt".to_string()].into()))), ..Default::default() }, ..Default::default() },
         ];
         for f in &filters {
@@ -837,10 +827,11 @@ mod tests {
         let kept = |picks: Picks| Filter { picks, ..Default::default() }.filter_indices(&entries, &[0, 1, 2, 3]);
         assert_eq!(kept(Picks::default()), [0, 1, 2, 3]);
         assert_eq!(kept(Picks { exts: ["wav".to_string()].into(), ..Default::default() }), [0, 1, 3]);
-        assert_eq!(kept(Picks { since_ms: Some(50), ..Default::default() }), [1, 2, 3]);
-        assert_eq!(kept(Picks { sizes: vec![(0, 100)], ..Default::default() }), [0, 2, 3]);
-        assert_eq!(kept(Picks { exts: ["wav".to_string()].into(), without_exts: true, ..Default::default() }), [2, 3]);
-        assert_eq!(kept(Picks { without_folders: true, ..Default::default() }), [0, 1, 2]);
+        let since = Rule::Time { created: false, spans: vec![(50, i64::MAX)] };
+        let small = Rule::Size { least: 0, most: 100, not: false };
+        assert_eq!(kept(Picks { rules: vec![since.clone()], ..Default::default() }), [1, 2, 3]);
+        assert_eq!(kept(Picks { rules: vec![small.clone()], ..Default::default() }), [0, 2, 3]);
+        assert_eq!(kept(Picks { rules: vec![since, small, Rule::FilesOnly], ..Default::default() }), [2], "every rule counts");
         let tagged = Some(Tagged::Names(std::sync::Arc::new(["new.png".to_string()].into())));
         assert_eq!(kept(Picks { tagged: tagged.clone(), ..Default::default() }), [2, 3]);
         assert_eq!(kept(Picks { tagged, without_tagged: true, ..Default::default() }), [0, 1, 3]);

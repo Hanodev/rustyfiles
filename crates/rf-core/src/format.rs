@@ -30,7 +30,7 @@ fn local(dt: &chrono::DateTime<Local>) -> String {
 }
 
 /// A local date as the system writes it, else "05.11.2026".
-fn local_date(dt: &chrono::DateTime<Local>) -> String {
+pub fn local_date(dt: &chrono::DateTime<Local>) -> String {
     SYSTEM_DATE.get().and_then(|f| f(dt)).unwrap_or_else(|| dt.format("%d.%m.%Y").to_string())
 }
 
@@ -60,6 +60,10 @@ fn date_style() -> DateStyle {
 /// Sizes in powers of 1000 instead of 1024 (Settings → Files & folders → Size format).
 pub fn set_decimal_sizes(on: bool) {
     DECIMAL.store(on, Ordering::Relaxed);
+}
+
+pub fn decimal_sizes() -> bool {
+    DECIMAL.load(Ordering::Relaxed)
 }
 
 /// Powers of 1024 written as KiB, MiB, GiB (the IEC names) instead of Explorer's KB, MB, GB. Decimal sizes keep KB, MB, GB, which are

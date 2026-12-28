@@ -6374,11 +6374,18 @@ impl Workspace {
                 .px_4()
                 .py_2()
                 .gap_3()
-                .items_center()
+                // (the filters may take several lines; the name box stays beside the first)
+                .items_start()
                 .border_b_1()
                 .border_color(p.divider)
-                .child(Icon::new(L::Folder).size(icon::MD).text_color(crate::theme::kind_color(crate::icons::Category::Folder, true)))
-                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("Şunlara göre filtrele")))
+                .child(
+                    h_flex()
+                        .h(rf_ui::tokens::input::TOOLBAR_HEIGHT)
+                        .gap_3()
+                        .items_center()
+                        .child(Icon::new(L::Folder).size(icon::MD).text_color(crate::theme::kind_color(crate::icons::Category::Folder, true)))
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().child(t!("Şunlara göre filtrele"))),
+                )
                 .child(
                     div()
                         .w(px(200.))

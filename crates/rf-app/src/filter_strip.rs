@@ -1,8 +1,10 @@
-//! The choices of the "Filter by" strip beside its name box: the type of a file, when it was changed, its size and its tags. They hold
-//! for the tab until they are taken back or the strip is closed, from folder to folder; folders are always shown, so that one can go on
-//! through them.
+//! The choices of the "Filter by" strip beside its name box: buttons for the usual types and the tags, and the rules added with
+//! "+ Filter" (`filter_rules`), each a chip that opens its panel (`filter_editor`). They hold for the tab until they are taken back or
+//! the strip is closed, from folder to folder; folders are always shown, unless a rule about names or folders leaves them out.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
@@ -12,10 +14,13 @@ use rf_core::entry::{Picks, Tagged};
 use rf_ui::tokens::icon;
 use rf_ui::{Icon, IconName as L, h_flex};
 
-#[path = "filter_panel.rs"]
-mod filter_panel;
+#[path = "filter_editor.rs"]
+mod filter_editor;
+#[path = "filter_rules.rs"]
+mod filter_rules;
 
 use super::Workspace;
+use filter_rules::{Clock, Field, Rule};
 use crate::fluent_menu::{Item, Menu, MenuIcon};
 use crate::icons::{Category, KNOWN_EXTS, category_for_ext};
 use crate::t;
@@ -23,6 +28,8 @@ use crate::theme::{self, Palette};
 
 /// Tags shown as dots in the strip; more would push the rest out of it.
 const TAGS_SHOWN: usize = 12;
+/// A longer value of a rule is cut; its tooltip has all of it.
+const VALUE_WIDE: f32 = 180.;
 /// The types that are 3D models: the icons' categories do not know them, and take some for text.
 const MODEL_EXTS: &[&str] = &[
     "glb", "gltf", "fbx", "obj", "stl", "ply", "step", "stp", "iges", "igs", "brep", "dae", "3ds", "3mf", "off", "usd", "usda", "usdc", "usdz", "abc", "wrl",
@@ -42,7 +49,7 @@ pub(crate) enum FileType {
 
 impl FileType {
     const ALL: [Self; 7] = [Self::Picture, Self::Video, Self::Sound, Self::Model, Self::Document, Self::Archive, Self::Code];
-    /// The types with a button in the strip; the others are in the panel.
+    /// The types with a button in the strip; the others are in the rule about types.
     const IN_STRIP: usize = 5;
 
     fn look(self) -> (L, &'static str) {
@@ -71,158 +78,47 @@ impl FileType {
     }
 }
 
-/// How far back the files shown go.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub(crate) enum When {
-    #[default]
-    Any,
-    Day,
-    Week,
-    Month,
-    Quarter,
-    Year,
-}
-
-impl When {
-    const ALL: [Self; 6] = [Self::Any, Self::Day, Self::Week, Self::Month, Self::Quarter, Self::Year];
-
-    fn span_ms(self) -> Option<i64> {
-        const DAY: i64 = 86_400_000;
-        match self {
-            Self::Any => None,
-            Self::Day => Some(DAY),
-            Self::Week => Some(7 * DAY),
-            Self::Month => Some(30 * DAY),
-            Self::Quarter => Some(90 * DAY),
-            Self::Year => Some(365 * DAY),
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Any => t!("Tümü"),
-            Self::Day => t!("Son 24 saat"),
-            Self::Week => t!("Son 7 gün"),
-            Self::Month => t!("Son 30 gün"),
-            Self::Quarter => t!("Son 90 gün"),
-            Self::Year => t!("Son 1 yıl"),
-        }
-    }
-}
-
-/// A step of the sizes; several can be chosen.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum SizeStep {
-    Tiny,
-    Small,
-    Medium,
-    Large,
-    Huge,
-}
-
-impl SizeStep {
-    const ALL: [Self; 5] = [Self::Tiny, Self::Small, Self::Medium, Self::Large, Self::Huge];
-
-    fn range(self) -> (u64, u64) {
-        const KB: u64 = 1024;
-        const MB: u64 = 1024 * KB;
-        match self {
-            Self::Tiny => (0, 100 * KB - 1),
-            Self::Small => (100 * KB, MB - 1),
-            Self::Medium => (MB, 10 * MB - 1),
-            Self::Large => (10 * MB, 100 * MB),
-            Self::Huge => (100 * MB + 1, u64::MAX),
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Tiny => t!("100 KB'tan küçük"),
-            Self::Small => t!("100 KB - 1 MB"),
-            Self::Medium => t!("1-10 MB"),
-            Self::Large => t!("10-100 MB"),
-            Self::Huge => t!("100 MB'tan büyük"),
-        }
-    }
-}
-
 /// What a tab's strip was set to.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub(crate) struct Choices {
     types: Vec<FileType>,
-    /// Single extensions, beside those of the types.
-    exts: BTreeSet<String>,
-    /// The types and extensions chosen are hidden, and everything else is shown.
-    hide_types: bool,
-    when: When,
-    /// The oldest time `when` stands for, taken when it was chosen: the list does not change by itself while it is looked at.
-    since_ms: Option<i64>,
-    by_created: bool,
-    sizes: Vec<SizeStep>,
     tags: Vec<u32>,
-    /// A file needs every tag chosen, not only one of them.
-    all_tags: bool,
-    /// Only the files without any tag (`tags` is empty then).
-    untagged: bool,
-    hide_folders: bool,
+    rules: Vec<Rule>,
+}
+
+fn exts_of(types: &[FileType]) -> BTreeSet<String> {
+    let known = KNOWN_EXTS.iter().chain(MODEL_EXTS);
+    known.filter(|e| types.iter().any(|t| t.has(e))).map(|e| e.to_string()).collect()
 }
 
 impl Choices {
     /// The choices as the list's filter understands them, for the list of `location`.
-    fn picks(&self, location: &Location, tags: &rf_core::tags::TagStore) -> Picks {
-        let tagged = (self.untagged || !self.tags.is_empty()).then(|| self.tagged(location, tags));
+    fn picks(&self, location: &Location, tags: &rf_core::tags::TagStore, clock: &Clock) -> Picks {
+        let about_tags = !self.tags.is_empty() || self.rules.iter().any(Rule::about_tags);
+        // (the store knows only the files that have tags: when the ones without are to be shown, it names those to leave out)
+        let untagged = self.wants_tags(&[]);
         Picks {
-            exts: self.exts(),
-            without_exts: self.hide_types,
-            since_ms: self.since_ms,
-            by_created: self.by_created,
-            sizes: self.sizes.iter().map(|step| step.range()).collect(),
-            tagged,
-            without_tagged: self.untagged,
-            without_folders: self.hide_folders,
+            exts: exts_of(&self.types),
+            rules: self.rules.iter().filter_map(|rule| rule.test(clock)).collect(),
+            tagged: about_tags.then(|| self.tagged(location, tags, !untagged)),
+            without_tagged: about_tags && untagged,
         }
     }
 
-    /// Whether a file with these tags is one the choice is about; for "No tag", every file that has one is.
+    /// Whether a file with these tags is one to show: it has one of the strip's tags, and every rule about tags agrees.
     fn wants_tags(&self, has: &[u32]) -> bool {
-        if self.untagged {
-            return !has.is_empty();
-        }
-        if self.all_tags {
-            return self.tags.iter().all(|id| has.contains(id));
-        }
-        self.tags.iter().any(|id| has.contains(id))
+        (self.tags.is_empty() || self.tags.iter().any(|id| has.contains(id))) && self.rules.iter().filter(|rule| rule.about_tags()).all(|rule| rule.wants_tags(has))
     }
 
-    /// A folder's own files are told by their names; the results of a search, a tag's page and the like come from many folders.
-    fn tagged(&self, location: &Location, tags: &rf_core::tags::TagStore) -> Tagged {
+    /// The files with tags that are to be shown, or those that are not. A folder's own files are told by their names; the results of
+    /// a search, a tag's page and the like come from many folders.
+    fn tagged(&self, location: &Location, tags: &rf_core::tags::TagStore, shown: bool) -> Tagged {
         if let Location::Path(dir) = location {
-            let chosen = tags.tagged_in(dir).filter(|item| self.wants_tags(&item.tags));
+            let chosen = tags.tagged_in(dir).filter(|item| self.wants_tags(&item.tags) == shown);
             return Tagged::Names(Arc::new(chosen.filter_map(|item| item.path.file_name().map(|n| n.to_string_lossy().to_lowercase())).collect()));
         }
-        let chosen = tags.items.values().filter(|item| self.wants_tags(&item.tags));
+        let chosen = tags.items.values().filter(|item| self.wants_tags(&item.tags) == shown);
         Tagged::Paths(Arc::new(chosen.map(|item| rf_core::navtree::norm(&item.path)).collect()))
-    }
-
-    fn exts(&self) -> BTreeSet<String> {
-        let known = KNOWN_EXTS.iter().chain(MODEL_EXTS);
-        let of_types = known.filter(|e| self.types.iter().any(|t| t.has(e))).map(|e| e.to_string());
-        of_types.chain(self.exts.iter().cloned()).collect()
-    }
-
-    fn choose_tag(&mut self, id: u32) {
-        self.untagged = false;
-        toggle(&mut self.tags, id);
-    }
-
-    fn choose_untagged(&mut self) {
-        self.untagged = !self.untagged;
-        self.tags.clear();
-    }
-
-    fn choose_when(&mut self, when: When, now_ms: i64) {
-        self.when = when;
-        self.since_ms = when.span_ms().map(|span| now_ms - span);
     }
 }
 
@@ -252,11 +148,26 @@ impl Workspace {
         if tab.read(cx).picks_made_for.as_ref() == Some(&made_for) {
             return;
         }
-        let picks = made_for.0.picks(&made_for.1, &cx.global::<crate::tags::Tags>().0);
+        let picks = made_for.0.picks(&made_for.1, &cx.global::<crate::tags::Tags>().0, &Clock::read());
         tab.update(cx, |v, cx| {
             v.set_picks(picks, cx);
             v.picks_made_for = Some(made_for);
         });
+    }
+
+    fn rule(&self, id: u64, cx: &App) -> Option<Rule> {
+        self.active_tab().read(cx).choices.rules.iter().find(|rule| rule.id == id).cloned()
+    }
+
+    fn change_rule(&mut self, id: u64, f: impl FnOnce(&mut Rule), cx: &mut Context<Self>) {
+        self.choose(
+            |c| {
+                if let Some(rule) = c.rules.iter_mut().find(|rule| rule.id == id) {
+                    f(rule);
+                }
+            },
+            cx,
+        );
     }
 
     /// The strip closed: every tab shows all its files again.
@@ -280,20 +191,6 @@ impl Workspace {
             let button = chip(("filter-type", i).into(), name, on, p, cx).child(Icon::new(sign).size(icon::MD).text_color(if on { p.accent } else { p.text_secondary }));
             row = row.child(button.on_click(cx.listener(move |this, _, _, cx| this.choose(|c| toggle(&mut c.types, kind), cx))));
         }
-        row = row.child(divider(p));
-        let when_on = now.when != When::Any;
-        row = row.child(
-            menu_chip("filter-when", L::CalendarDays, t!("Değiştirme tarihi"), when_on.then(|| now.when.label()), p, cx)
-                .on_click(cx.listener(|this, _, window, cx| this.when_menu(window, cx))),
-        );
-        let size_chosen = match now.sizes.as_slice() {
-            [] => None,
-            [one] => Some(one.label()),
-            _ => Some(t!("Birkaç boyut")),
-        };
-        row = row.child(
-            menu_chip("filter-size", L::HardDrive, t!("Boyut"), size_chosen, p, cx).on_click(cx.listener(|this, _, window, cx| this.size_menu(window, cx))),
-        );
         let tags: Vec<_> = cx.global::<crate::tags::Tags>().0.defs.iter().take(TAGS_SHOWN).cloned().collect();
         if !tags.is_empty() {
             row = row.child(divider(p));
@@ -305,52 +202,96 @@ impl Workspace {
             row = row.child(
                 chip(("filter-tag", id as usize).into(), crate::i18n::td(&tag.name), on, p, cx)
                     .child(dot)
-                    .on_click(cx.listener(move |this, _, _, cx| this.choose(|c| c.choose_tag(id), cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| this.choose(|c| toggle(&mut c.tags, id), cx))),
             );
+        }
+        row = row.child(divider(p));
+        let clock = Clock::read();
+        for rule in &now.rules {
+            row = row.child(self.rule_chip(rule, &clock, p, cx));
         }
         let clear = (now != Choices::default()).then(|| {
             chip("filter-clear".into(), t!("Temizle"), false, p, cx)
                 .child(Icon::new(L::X).size(icon::SM).text_color(p.text_secondary))
                 .on_click(cx.listener(|this, _, _, cx| this.choose(|c| *c = Choices::default(), cx)))
         });
-        row.child(self.panel_button(&now, p, cx)).children(clear).into_any_element()
+        // (one piece: the cross does not go to a new line by itself)
+        let add = h_flex().gap_1().child(self.add_button(p, cx)).children(clear);
+        row.flex_1().min_w_0().child(add).into_any_element()
     }
 
-    fn when_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let now = self.active_tab().read(cx).choices.when;
-        let me = cx.entity().downgrade();
-        let items = When::ALL.into_iter().map(|when| {
-            let me = me.clone();
-            Item::action(when.label(), MenuIcon::None, move |_, cx| {
-                let at = chrono::Utc::now().timestamp_millis();
-                let _ = me.update(cx, |ws, cx| ws.choose(|c| c.choose_when(when, at), cx));
-            })
-            .checked(when == now)
-        });
-        let menu = Menu { quick: Vec::new(), items: items.collect() };
-        crate::fluent_menu::show_context(menu, window.mouse_position(), window, cx);
+    fn rule_chip(&self, rule: &Rule, clock: &Clock, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = rule.id;
+        let (sign, name) = rule.field.look();
+        let on = rule.works(clock);
+        let defs = &cx.global::<crate::tags::Tags>().0.defs;
+        let value = rule.value(|id| defs.iter().find(|tag| tag.id == id).map(|tag| crate::i18n::td(&tag.name).to_string()));
+        let about = format!("{name}: {} {value}", rule.op.label(rule.field));
+        let (place, probe) = placed();
+        let hover = p.pressed;
+        let remove = h_flex()
+            .id(("filter-rule-remove", id as usize))
+            .role(Role::Button)
+            .aria_label(t!("Filtreyi kaldır"))
+            .size(px(18.))
+            .justify_center()
+            .rounded(theme::RADIUS_SM)
+            .hover(move |d| d.bg(hover))
+            .child(Icon::new(L::X).size(icon::XS).text_color(p.text_secondary))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.choose(|c| c.rules.retain(|rule| rule.id != id), cx);
+            }));
+        chip(("filter-rule", id as usize).into(), about, on, p, cx)
+            .relative()
+            .when(!on, |d| d.border_color(p.divider))
+            .child(probe)
+            .child(Icon::new(sign).size(icon::MD).text_color(if on { p.accent } else { p.text_secondary }))
+            .child(div().text_xs().text_color(p.text_secondary).child(name))
+            .when(!value.is_empty(), |d| d.child(div().text_xs().max_w(px(VALUE_WIDE)).truncate().child(value)))
+            .child(remove)
+            .on_click(cx.listener(move |_, _, window, cx| edit(cx.entity().downgrade(), id, place.get(), window, cx)))
     }
 
-    fn size_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let now = self.active_tab().read(cx).choices.sizes.clone();
-        let me = cx.entity().downgrade();
-        let any = {
-            let me = me.clone();
-            Item::action(t!("Tümü"), MenuIcon::None, move |_, cx| {
-                let _ = me.update(cx, |ws, cx| ws.choose(|c| c.sizes.clear(), cx));
-            })
-            .checked(now.is_empty())
-        };
-        let steps = SizeStep::ALL.into_iter().map(|size| {
-            let me = me.clone();
-            Item::action(size.label(), MenuIcon::None, move |_, cx| {
-                let _ = me.update(cx, |ws, cx| ws.choose(|c| c.sizes = vec![size], cx));
-            })
-            .checked(now.contains(&size))
-        });
-        let menu = Menu { quick: Vec::new(), items: std::iter::once(any).chain(steps).collect() };
-        crate::fluent_menu::show_context(menu, window.mouse_position(), window, cx);
+    /// The menu of what can be asked. The rule chosen is added at once and its panel opens, with the cursor in its field.
+    fn add_button(&self, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (place, probe) = placed();
+        chip("filter-add".into(), t!("Filtre ekle"), false, p, cx)
+            .relative()
+            .child(probe)
+            .child(Icon::new(L::Plus).size(icon::SM).text_color(p.text_secondary))
+            .child(div().text_xs().text_color(p.text_secondary).child(t!("Filtre")))
+            .on_click(cx.listener(move |_, _, window, cx| {
+                let at = place.get();
+                let me = cx.entity().downgrade();
+                let items = Field::ALL.into_iter().map(|field| {
+                    let me = me.clone();
+                    let (sign, name) = field.look();
+                    Item::action(name, MenuIcon::Lucide(sign), move |window, cx| {
+                        let rule = Rule::new(field);
+                        let id = rule.id;
+                        let _ = me.update(cx, |ws, cx| ws.choose(|c| c.rules.push(rule), cx));
+                        // (the new chip stands where the button was)
+                        edit(me.clone(), id, at, window, cx);
+                    })
+                });
+                let menu = Menu { quick: Vec::new(), items: items.collect() };
+                crate::fluent_menu::show(menu, at, window, cx);
+            }))
     }
+}
+
+/// Opens a rule's panel after this update: its first frame reads the workspace.
+fn edit(me: WeakEntity<Workspace>, id: u64, at: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    window.defer(cx, move |window, cx| filter_editor::open(me, id, at, window, cx));
+}
+
+/// Where a menu or panel under the element that holds the probe goes, known once it is drawn.
+fn placed() -> (Rc<Cell<Point<Pixels>>>, impl IntoElement) {
+    let place = Rc::new(Cell::new(Point::default()));
+    let seen = place.clone();
+    let probe = canvas(move |b, _, _| seen.set(b.bottom_left() + point(px(0.), px(4.))), |_, _, _, _| {}).absolute().inset_0();
+    (place, probe)
 }
 
 fn divider(p: &Palette) -> Div {
@@ -379,37 +320,45 @@ fn chip(id: ElementId, name: impl Into<SharedString>, on: bool, p: &Palette, cx:
         .when(!crate::fluent_menu::is_open(cx), |d| d.tooltip(move |_, cx| rf_ui::tooltip::text(&name, cx)))
 }
 
-/// A chip that opens a menu; it says what was chosen there.
-fn menu_chip(id: &'static str, sign: L, name: &'static str, chosen: Option<&'static str>, p: &Palette, cx: &App) -> Stateful<Div> {
-    let on = chosen.is_some();
-    chip(id.into(), name, on, p, cx)
-        .child(Icon::new(sign).size(icon::MD).text_color(if on { p.accent } else { p.text_secondary }))
-        .when_some(chosen, |d, text| d.child(div().text_xs().child(text)))
-        .child(Icon::new(L::ChevronDown).size(icon::XS).text_color(p.text_tertiary))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Choices, FileType, SizeStep, When};
+    use super::filter_rules::{Clock, Field, Op, Rule};
+    use super::{Choices, FileType};
     use rf_core::{Entry, EntryKind, Location, entry::Filter};
 
-    fn kept(choices: &Choices, tags: &rf_core::tags::TagStore, name: &str, size: u64, modified: i64) -> bool {
-        let filter = Filter { picks: choices.picks(&Location::Path("C:\\a".into()), tags), ..Default::default() };
-        filter.accepts(&Entry::new(name, EntryKind::File, size, modified, 0, 0))
+    fn clock() -> Clock {
+        Clock { now: chrono::Local::now(), order: Default::default() }
+    }
+
+    fn kept(choices: &Choices, tags: &rf_core::tags::TagStore, name: &str, size: u64) -> bool {
+        let filter = Filter { picks: choices.picks(&Location::Path("C:\\a".into()), tags, &clock()), ..Default::default() };
+        filter.accepts(&Entry::new(name, EntryKind::File, size, 0, 0, 0))
+    }
+
+    fn about_tags(op: Op, tags: &[u32]) -> Rule {
+        Rule { op, tags: tags.to_vec(), ..Rule::new(Field::Tags) }
     }
 
     #[test]
-    fn types_add_up_and_the_other_choices_narrow() {
+    fn types_add_up_and_the_rules_narrow() {
         let none = rf_core::tags::TagStore::default();
         let mut c = Choices { types: vec![FileType::Sound, FileType::Model], ..Default::default() };
-        assert!(kept(&c, &none, "a.wav", 1, 0) && kept(&c, &none, "a.FBX", 1, 0) && kept(&c, &none, "a.step", 1, 0));
-        assert!(!kept(&c, &none, "a.png", 1, 0));
-        c.sizes = vec![SizeStep::Huge];
-        assert!(!kept(&c, &none, "a.wav", 1, 0) && kept(&c, &none, "a.wav", 200 << 20, 0));
-        c.choose_when(When::Day, 100_000_000);
-        assert!(!kept(&c, &none, "a.wav", 200 << 20, 1_000) && kept(&c, &none, "a.wav", 200 << 20, 99_000_000));
-        c.choose_when(When::Any, 100_000_000);
-        assert!(kept(&c, &none, "a.wav", 200 << 20, 1_000));
+        assert!(kept(&c, &none, "a.wav", 1) && kept(&c, &none, "a.FBX", 1) && kept(&c, &none, "a.step", 1));
+        assert!(!kept(&c, &none, "a.png", 1));
+        c.rules = vec![Rule { text: "100".into(), ..Rule::new(Field::Size) }, Rule::new(Field::Name)];
+        assert!(!kept(&c, &none, "a.wav", 1) && kept(&c, &none, "a.wav", 200 << 20), "a rule not filled in yet does not count");
+        c.rules[1].text = "kick".into();
+        assert!(!kept(&c, &none, "a.wav", 200 << 20) && kept(&c, &none, "Kick 1.wav", 200 << 20));
+    }
+
+    #[test]
+    fn a_rule_about_types_takes_single_extensions_and_can_leave_them_out() {
+        let none = rf_core::tags::TagStore::default();
+        let mut rule = Rule { types: vec![FileType::Archive], exts: ["tres".to_string()].into(), text: ".gd".into(), ..Rule::new(Field::Type) };
+        let shown = |rule: &Rule| ["a.zip", "a.TRES", "a.gd", "a.png"].map(|name| kept(&Choices { rules: vec![rule.clone()], ..Default::default() }, &none, name, 1));
+        assert_eq!(shown(&rule), [true, true, true, false]);
+        rule.op = Op::IsNot;
+        assert_eq!(shown(&rule), [false, false, false, true]);
     }
 
     #[test]
@@ -418,8 +367,8 @@ mod tests {
         let id = tags.add("Good", 0xFF0000);
         tags.toggle(&["C:\\a\\One.wav".into(), "C:\\b\\two.wav".into()], id);
         let c = Choices { tags: vec![id], ..Default::default() };
-        assert!(kept(&c, &tags, "One.wav", 1, 0));
-        assert!(!kept(&c, &tags, "two.wav", 1, 0));
+        assert!(kept(&c, &tags, "One.wav", 1));
+        assert!(!kept(&c, &tags, "two.wav", 1));
     }
 
     #[test]
@@ -428,61 +377,27 @@ mod tests {
         let id = tags.add("Good", 0xFF0000);
         tags.toggle(&["C:\\a\\deep\\One.wav".into()], id);
         let c = Choices { tags: vec![id], ..Default::default() };
-        let picks = c.picks(&Location::Search { root: "C:\\a".into(), query: "one".into() }, &tags);
+        let picks = c.picks(&Location::Search { root: "C:\\a".into(), query: "one".into() }, &tags, &clock());
         let paths = picks.tagged_paths().expect("compared by path");
         assert!(paths.contains(&rf_core::navtree::norm("c:\\A\\deep\\one.wav".as_ref())));
         assert!(!paths.contains(&rf_core::navtree::norm("C:\\a\\other\\One.wav".as_ref())), "a file of the same name without the tag");
     }
 
     #[test]
-    fn single_extensions_join_the_types_and_can_be_hidden_instead() {
-        let none = rf_core::tags::TagStore::default();
-        let mut c = Choices { types: vec![FileType::Archive], exts: ["tres".to_string()].into(), ..Default::default() };
-        assert!(kept(&c, &none, "a.zip", 1, 0) && kept(&c, &none, "a.TRES", 1, 0) && !kept(&c, &none, "a.png", 1, 0));
-        c.hide_types = true;
-        assert!(!kept(&c, &none, "a.zip", 1, 0) && !kept(&c, &none, "a.tres", 1, 0) && kept(&c, &none, "a.png", 1, 0));
-        c = Choices { hide_types: true, ..Default::default() };
-        assert!(kept(&c, &none, "a.zip", 1, 0), "nothing chosen hides nothing");
-    }
-
-    #[test]
-    fn the_size_steps_leave_no_gap_and_add_up() {
-        for pair in SizeStep::ALL.windows(2) {
-            assert_eq!(pair[0].range().1 + 1, pair[1].range().0);
-        }
-        let none = rf_core::tags::TagStore::default();
-        let c = Choices { sizes: vec![SizeStep::Tiny, SizeStep::Huge], ..Default::default() };
-        assert!(kept(&c, &none, "a", 1, 0) && kept(&c, &none, "a", 200 << 20, 0) && !kept(&c, &none, "a", 2 << 20, 0));
-    }
-
-    #[test]
-    fn every_tag_or_no_tag_can_be_asked_for() {
+    fn every_way_of_asking_about_tags() {
         let mut tags = rf_core::tags::TagStore::default();
         let (good, loud) = (tags.add("Good", 0xFF0000), tags.add("Loud", 0x00FF00));
         tags.toggle(&["C:\\a\\both.wav".into(), "C:\\a\\one.wav".into()], good);
         tags.toggle(&["C:\\a\\both.wav".into()], loud);
-        let mut c = Choices { tags: vec![good, loud], ..Default::default() };
-        assert!(kept(&c, &tags, "both.wav", 1, 0) && kept(&c, &tags, "one.wav", 1, 0));
-        c.all_tags = true;
-        assert!(kept(&c, &tags, "both.wav", 1, 0) && !kept(&c, &tags, "one.wav", 1, 0));
-        c.choose_untagged();
-        assert!(!kept(&c, &tags, "both.wav", 1, 0) && !kept(&c, &tags, "one.wav", 1, 0) && kept(&c, &tags, "none.wav", 1, 0));
-        c.choose_tag(good);
-        assert!(kept(&c, &tags, "one.wav", 1, 0) && !kept(&c, &tags, "none.wav", 1, 0), "a tag takes the place of no tag");
-    }
-
-    #[test]
-    fn folders_can_be_hidden_and_the_created_time_used() {
-        let none = rf_core::tags::TagStore::default();
-        let accepts = |c: &Choices, e: &Entry| Filter { picks: c.picks(&Location::Path("C:\\a".into()), &none), ..Default::default() }.accepts(e);
-        let folder = Entry::new("sub", EntryKind::Dir, 0, 0, 0, 0);
-        assert!(accepts(&Choices::default(), &folder));
-        assert!(!accepts(&Choices { hide_folders: true, ..Default::default() }, &folder));
-        let copied_today = Entry::new("a.png", EntryKind::File, 1, 1_000, 99_000_000, 0);
-        let mut c = Choices::default();
-        c.choose_when(When::Day, 100_000_000);
-        assert!(!accepts(&c, &copied_today));
-        c.by_created = true;
-        assert!(accepts(&c, &copied_today));
+        let shown = |c: &Choices| ["both.wav", "one.wav", "none.wav"].map(|name| kept(c, &tags, name, 1));
+        let ruled = |op, ids: &[u32]| shown(&Choices { rules: vec![about_tags(op, ids)], ..Default::default() });
+        assert_eq!(ruled(Op::Has, &[good, loud]), [true, true, false]);
+        assert_eq!(ruled(Op::All, &[good, loud]), [true, false, false]);
+        assert_eq!(ruled(Op::HasNot, &[loud]), [false, true, true]);
+        assert_eq!(ruled(Op::Empty, &[]), [false, false, true]);
+        assert_eq!(ruled(Op::Filled, &[]), [true, true, false]);
+        assert_eq!(ruled(Op::Has, &[]), [true, true, true], "no tag chosen yet");
+        let both = Choices { tags: vec![good], rules: vec![about_tags(Op::HasNot, &[loud])], ..Default::default() };
+        assert_eq!(shown(&both), [false, true, false], "the strip's tag and the rule together");
     }
 }
