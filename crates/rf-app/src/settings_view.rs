@@ -148,8 +148,11 @@ struct Searched {
 const NAV_STRIP_BELOW: f32 = 656.0;
 const NAV_W: f32 = 248.0;
 const NAV_STRIP_W: f32 = 60.0;
-/// The most a page takes of a wide window, with the margins at its two sides (room for two columns of panes).
-const PAGE_MAX_W: f32 = 1320.0;
+/// The most a page takes of a wide window, with the margins at its two sides: two columns of panes, each as wide as a page of one
+/// column was (on a 3440 px screen more than half of the window was empty beside them).
+const PAGE_MAX_W: f32 = 1928.0;
+/// The most a list of one column takes, a search's results, the add-ons or a page of one pane: wider, a name and its switch are too far apart.
+const ONE_COLUMN_MAX_W: f32 = 1272.0;
 const PAGE_MARGINS: f32 = 48.0;
 
 /// Where the search box is drawn: (at the top of the list of pages, in the page). It stands at the top of the list on every page,
@@ -181,7 +184,8 @@ fn ui(cx: &mut App) -> &mut Ui {
 /// page chooses how many cards go in a row by it.
 pub(crate) fn content_width(cx: &mut App) -> f32 {
     let w = ui(cx).pane_w;
-    if w <= 0.0 { 0.0 } else { (w - if nav_is_strip(w) { NAV_STRIP_W } else { NAV_W }).min(PAGE_MAX_W) - PAGE_MARGINS }
+    let most = if ui(cx).at.cat == Cat::Addons { ONE_COLUMN_MAX_W } else { PAGE_MAX_W - PAGE_MARGINS };
+    if w <= 0.0 { 0.0 } else { (w - if nav_is_strip(w) { NAV_STRIP_W } else { NAV_W } - PAGE_MARGINS).min(most) }
 }
 
 /// A setting found while every page is built for the search: its texts and where it is.
@@ -2064,7 +2068,7 @@ fn category_panes(cat: Cat, p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyE
             nav::Block::Wide(info) => pane(info),
             nav::Block::Columns(left, right) if right.is_empty() && preview.is_none() => {
                 // (a page of one pane: no empty half beside it)
-                v_flex().w_full().gap(space::MD).children(left.into_iter().map(&mut pane)).into_any_element()
+                v_flex().w_full().max_w(px(ONE_COLUMN_MAX_W)).gap(space::MD).children(left.into_iter().map(&mut pane)).into_any_element()
             }
             nav::Block::Columns(left, right) => {
                 let left = left.into_iter().map(&mut pane).collect();
@@ -2330,6 +2334,9 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
         (title, rows)
     };
     let paned = page_shown && at.sub != Some(Sub::Overview);
+    // (inside the page, not the page itself: its left edge stays where the other pages have theirs)
+    let most = if !page_shown || at.cat == Cat::Addons { ONE_COLUMN_MAX_W } else { PAGE_MAX_W };
+    let gap = if paned { space::MD } else { space::SM };
     h_flex()
         .size_full()
         .relative()
@@ -2369,11 +2376,12 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                                 .relative()
                                 .w_full()
                                 .max_w(px(PAGE_MAX_W))
+                                // (what a wider window has left stands at both sides)
+                                .mx_auto()
                                 .px_6()
                                 .pt_5()
                                 .pb_8()
-                                .when(!paned, |d| d.gap_2())
-                                .when(paned, |d| d.gap(space::MD))
+                                .gap(gap)
                                 // Close any open dropdown popup if the page scrolls (wheel, scrollbar drag, or keyboard),
                                 // even when the trigger scrolled completely out of view.
                                 .child(
@@ -2399,6 +2407,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                                 .child(
                                     h_flex()
                                         .w_full()
+                                        .max_w(px(most))
                                         .min_w_0()
                                         .items_center()
                                         .justify_between()
@@ -2407,7 +2416,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                                         .child(typography::TITLE.apply(div()).min_w_0().when(crate::i18n::active().is_rtl(), |d| d.flex()).child(title))
                                         .child(h_flex().flex_shrink_0().gap_2().items_center().children(title_tools)),
                                 )
-                                .children(body),
+                                .child(v_flex().w_full().max_w(px(most)).gap(gap).children(body)),
                         )
                     },
                 )
